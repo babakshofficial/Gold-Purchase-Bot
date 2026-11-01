@@ -8,15 +8,12 @@ Default: retrain every 7 days; override with TRAIN_INTERVAL_HOURS.
 from __future__ import annotations
 
 import logging
-import os
 import time
 from pathlib import Path
 
-from dotenv import load_dotenv
-
+import config
+from db import init_schema, resolve_db_path
 from predictor import train_and_save
-
-load_dotenv()
 
 logging.basicConfig(
     level=logging.INFO,
@@ -25,12 +22,12 @@ logging.basicConfig(
 )
 logger = logging.getLogger("train_service")
 
-DB_PATH = os.getenv("TRAIN_DB_PATH", "gold_bot.db")
-MODELS_DIR = os.getenv("TRAIN_MODELS_DIR", "models")
+DB_PATH = resolve_db_path()
+MODELS_DIR = config.models_dir()
 # Default weekly (168 hours). Example daily: TRAIN_INTERVAL_HOURS=24
-TRAIN_INTERVAL_HOURS = float(os.getenv("TRAIN_INTERVAL_HOURS", "168"))
+TRAIN_INTERVAL_HOURS = config.train_interval_hours()
 # Run a training pass immediately on startup (1/true/yes)
-TRAIN_ON_START = os.getenv("TRAIN_ON_START", "1").strip().lower() in {"1", "true", "yes"}
+TRAIN_ON_START = config.train_on_start()
 
 
 def run_training() -> bool:
@@ -74,6 +71,7 @@ def main():
         MODELS_DIR,
     )
 
+    init_schema()
     if TRAIN_ON_START:
         run_training()
 

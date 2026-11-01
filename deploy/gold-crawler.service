@@ -1,0 +1,22 @@
+[Unit]
+Description=Gold Crawler Service
+After=network.target
+
+[Service]
+User=babak
+Group=babak
+WorkingDirectory=/home/babak/Desktop/Projects/gold-bot
+
+# Use the Python interpreter directly from the virtual environment
+ExecStart=proxychains4 /home/babak/Desktop/Projects/gold-bot/.venv/bin/python /home/babak/Desktop/Projects/gold-bot/crawler.py
+
+# Restart on failure (e.g., if the script crashes)
+Restart=on-failure
+RestartSec=10
+
+# Send output to the systemd journal (view with journalctl)
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

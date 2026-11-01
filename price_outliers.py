@@ -5,12 +5,13 @@ from __future__ import annotations
 import sqlite3
 import statistics
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from db import connect
 from pricing import fair_gold_price
+from time_utils import parse_datetime
 
-DEFAULT_DB = "gold_bot.db"
 
 # Rough physical bounds for Iranian 18k gold bot data (Toman / USD).
 TALA_MIN = 4_000_000
@@ -22,6 +23,8 @@ OUNCE_USD_MAX = 7_000
 FAIR_REL_TOL = 0.08
 DIFF_ABS_TOL = 80_000
 JUMP_FRAC = 0.15
+# A jump across a longer gap in the data is an ordinary market move.
+JUMP_MAX_GAP = timedelta(days=1)
 IQR_MULTIPLIER = 3.0
 MIN_ROWS_FOR_IQR = 12
 
@@ -37,7 +40,7 @@ class PriceOutlier:
     reasons: tuple[str, ...]
 
 
-def _fetch_rows(db_path: str) -> list[tuple]:
+def _fetch_rows(db_path: str | None) -> list[tuple]:
     conn = connect(db_path)
     try:
         c = conn.cursor()
@@ -110,6 +113,7 @@ def detect_price_outliers(
 
     outliers: list[PriceOutlier] = []
     prev_tala: float | None = None
+    prev_time: datetime | None = None
 
     for p in parsed:
         reasons: list[str] = []
@@ -143,12 +147,20 @@ def detect_price_outliers(
         if diff_bounds and (diff_f < diff_bounds[0] or diff_f > diff_bounds[1]):
             reasons.append("difference_iqr")
 
-        if prev_tala is not None and prev_tala > 0:
+        row_time = parse_datetime(p["ts"])
+        if (
+            prev_tala is not None
+            and prev_tala > 0
+            and row_time is not None
+            and prev_time is not None
+            and row_time - prev_time <= JUMP_MAX_GAP
+        ):
             jump = abs(tala_f - prev_tala) / prev_tala
             if jump >= JUMP_FRAC:
                 reasons.append("tala_jump")
 
         prev_tala = tala_f
+        prev_time = row_time
 
         if reasons:
             outliers.append(

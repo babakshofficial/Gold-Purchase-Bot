@@ -15,7 +15,6 @@ USD_CHANNEL_PRIMARY = "nerkhedular"
 USD_CHANNEL_FALLBACK = "tgjucurrency"
 USD_CHANNEL_PRIMARY_URL = f"https://t.me/s/{USD_CHANNEL_PRIMARY}"
 USD_CHANNEL_FALLBACK_URL = f"https://t.me/s/{USD_CHANNEL_FALLBACK}"
-DEFAULT_DB = "gold_bot.db"
 
 NERKHEDULAR_MARKER = "دلار فردایی تهران"
 TGJU_MARKER = "قیمت ارزهای آزاد"

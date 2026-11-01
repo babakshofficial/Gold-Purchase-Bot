@@ -6,12 +6,12 @@ from __future__ import annotations
 import argparse
 import sys
 
-from price_outliers import DEFAULT_DB, delete_price_outliers, detect_price_outliers, summarize_for_cli
+from price_outliers import delete_price_outliers, detect_price_outliers, summarize_for_cli
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Find/remove bad price_history rows")
-    parser.add_argument("--db", default=DEFAULT_DB, help="Path to SQLite DB")
+    parser.add_argument("--db", default=None, help="Path to SQLite DB (default: the configured one)")
     parser.add_argument(
         "--delete",
         action="store_true",

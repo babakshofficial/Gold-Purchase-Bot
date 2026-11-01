@@ -4,10 +4,15 @@ import time
 
 import requests
 
-from crypto_fetch import CRYPTO_CHANNEL_USERNAME, fetch_crypto_prices, save_crypto_price_history
-from db import connect
+from crypto_fetch import (
+    CRYPTO_CHANNEL_USERNAME,
+    STAGE1_SYMBOLS,
+    fetch_crypto_prices,
+    save_crypto_price_history,
+)
+from db import connect, init_schema
 from gold_fetch import fetch_and_parse_gold
-from market_indicators import calculate_market_indicators
+from market_indicators import RSI_LOOKBACK_HOURS, calculate_market_indicators
 from metals_fetch import METALS_CHANNEL_USERNAME, fetch_metals_prices
 from pricing import fair_gold_price
 from price_store import save_market_snapshot
@@ -72,8 +77,11 @@ def get_price_history_for_analysis_crawler(hours=TREND_HOURS):
         conn.close()
 
 
-def calculate_rsi_and_volatility_and_trend_crawler(differences):
-    metrics = calculate_market_indicators([float(d) for d in differences])
+def calculate_rsi_and_volatility_and_trend_crawler(differences, rsi_differences=None):
+    metrics = calculate_market_indicators(
+        [float(d) for d in differences],
+        [float(d) for d in rsi_differences] if rsi_differences is not None else None,
+    )
     return metrics["rsi"], metrics["volatility"], metrics["trend"]
 
 
@@ -114,8 +122,10 @@ def crawl_gold_market() -> bool:
         recent_history = get_price_history_for_analysis_crawler(TREND_HOURS)
         recent_differences = [h[1] for h in recent_history]
         differences_for_analysis = recent_differences + [difference]
+        rsi_history = [h[1] for h in get_price_history_for_analysis_crawler(RSI_LOOKBACK_HOURS)]
         rsi, volatility, trend = calculate_rsi_and_volatility_and_trend_crawler(
-            differences_for_analysis
+            differences_for_analysis,
+            rsi_history + [difference],
         )
         save_price_history_crawler(
             tala, usd_toman, ounce, fair_price, difference, rsi, volatility, trend
@@ -171,6 +181,9 @@ def crawl_crypto_prices() -> bool:
             logger.warning("Crawler crypto: empty price map")
             return False
         n = save_crypto_price_history(prices)
+        missing = [s for s in STAGE1_SYMBOLS if s not in prices]
+        if missing:
+            logger.warning("Crawler crypto: no price for %s", missing)
         logger.info(
             "Crawler crypto saved %s symbols: %s (via @%s + fallbacks)",
             n,
@@ -192,6 +205,7 @@ def run_crawl_cycle():
 
 # ================= MAIN CRAWLER LOOP =================
 def main():
+    init_schema()
     logger.info(
         "Crawler started. Gold/fair: @%s + USD @%s (fallback @%s) | "
         "Metals: @%s | Crypto: @%s + fallbacks | interval=%ss",

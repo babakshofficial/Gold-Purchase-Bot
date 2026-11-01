@@ -13,13 +13,14 @@ from db import connect
 import requests
 
 from channel_fetch import FETCH_BUDGET_SEC, FetchBudget, post_texts_from_html
-from pricing import normalize
+from pricing import MESGHAL_GRAMS, normalize
 
 logger = logging.getLogger("gold_bot")
 
 METALS_CHANNEL_USERNAME = "Zarpay724"
 METALS_CHANNEL_URL = f"https://t.me/s/{METALS_CHANNEL_USERNAME}"
-DEFAULT_DB = "gold_bot.db"
+# Older stored prices count as unavailable rather than as a stale value.
+DB_FALLBACK_MAX_AGE_HOURS = 48
 DEFAULT_MESSAGES_TO_SCAN = 10
 
 GOLD_TOMAN_MIN = 4_000_000
@@ -28,8 +29,6 @@ SILVER_TOMAN_MIN = 50_000
 SILVER_TOMAN_MAX = 5_000_000
 COPPER_TOMAN_MIN = 500
 COPPER_TOMAN_MAX = 100_000
-
-MESGHAL_GRAMS = 4.6083
 
 
 def _parse_int_amount(raw: str) -> float:
@@ -161,7 +160,7 @@ def save_metals_price_history(
     silver: float,
     copper: float,
     *,
-    db_path: str = DEFAULT_DB,
+    db_path: str | None = None,
     source: str = "zarpay724",
 ) -> None:
     conn = connect(db_path)
@@ -178,14 +177,20 @@ def save_metals_price_history(
         conn.close()
 
 
-def last_metals_from_db(db_path: str = DEFAULT_DB) -> MetalsPrices | None:
+def last_metals_from_db(
+    db_path: str | None = None,
+    *,
+    max_age_hours: float = DB_FALLBACK_MAX_AGE_HOURS,
+) -> MetalsPrices | None:
     conn = connect(db_path)
     try:
         c = conn.cursor()
         c.execute(
             """SELECT gold_price, silver_price, copper_price, source
                FROM metals_price_history
-               ORDER BY timestamp DESC LIMIT 30"""
+               WHERE timestamp >= datetime('now', ?)
+               ORDER BY timestamp DESC LIMIT 30""",
+            (f"-{float(max_age_hours)} hours",),
         )
         for gold, silver, copper, source in c.fetchall():
             if is_plausible_metals_prices(gold, silver, copper):
@@ -206,7 +211,7 @@ def last_metals_from_db(db_path: str = DEFAULT_DB) -> MetalsPrices | None:
 def fetch_metals_prices(
     session: requests.Session | None = None,
     *,
-    db_path: str = DEFAULT_DB,
+    db_path: str | None = None,
     max_attempts: int = 3,
     timeout: float | tuple[float, float] = 30,
     backoff_factor: float = 2,

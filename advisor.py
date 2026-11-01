@@ -17,11 +17,11 @@ def _fallback_advice(
     ret = prediction.get("expected_return", 0) or 0
     signal_fa = {"BUY": "خرید", "SELL": "فروش", "HOLD": "نگهداری"}.get(signal, signal)
     return (
-        "🤖 **تحلیل هوشمند** (آفلاین):\n"
+        "🤖 تحلیل هوشمند (آفلاین):\n"
         f"با توجه به هدف «{user_goal}» و ریسک «{user_risk}»، "
         f"بازده مورد انتظار حدود {ret:+.2f}% است.\n"
         f"{'✅' if signal == 'BUY' else '🔴' if signal == 'SELL' else '🟡'} "
-        f"توصیه مدل: **{signal_fa}**.\n"
+        f"توصیه مدل: {signal_fa}.\n"
         "⚠️ این تحلیل بر اساس مدل آماری است و توصیه مالی قطعی نیست."
     )
 
@@ -76,4 +76,4 @@ async def get_persian_advice(
     )
     if not content:
         return _fallback_advice(user_goal, user_risk, prediction, signal)
-    return f"🤖 **تحلیل هوشمند:**\n{content}"
+    return f"🤖 تحلیل هوشمند:\n{content}"

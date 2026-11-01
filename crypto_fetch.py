@@ -8,6 +8,7 @@ import requests
 
 from channel_fetch import FetchBudget, post_texts_from_html
 from pricing import normalize
+from usd_fetch import USD_TOMAN_MAX, USD_TOMAN_MIN
 
 logger = logging.getLogger("gold_bot")
 
@@ -18,6 +19,14 @@ CRYPTO_PRICE_FEED_USERNAME = "CryptoPriceFeed"
 CRYPTO_PRICE_FEED_URL = f"https://t.me/s/{CRYPTO_PRICE_FEED_USERNAME}"
 
 STAGE1_SYMBOLS = ("BTC", "ETH", "TRX", "USDT")
+WALLEX_MARKETS_URL = "https://api.wallex.ir/v1/markets"
+# Wide USD ranges that still catch a wrong unit or a wrong Toman rate.
+PLAUSIBLE_USD_RANGE = {
+    "BTC": (5_000, 2_000_000),
+    "ETH": (100, 200_000),
+    "TRX": (0.01, 20),
+    "USDT": (0.5, 1.5),
+}
 MARKET_POST_MARKER = "ارز منتخب بازار"
 RANDOM_POST_MARKER = "انتخاب تصادفی"
 FEED_FALLBACK_SYMBOLS = ("BTC", "ETH")
@@ -26,6 +35,58 @@ REQUEST_TIMEOUT = 30
 MAX_FETCH_ATTEMPTS = 5
 RETRY_BACKOFF_FACTOR = 2
 MESSAGES_TO_SCAN = 5
+
+
+def is_plausible_crypto_price(symbol: str, usd: float | None, toman: float | None) -> bool:
+    """Reject prices outside the coin's range or implying an impossible USD/Toman rate."""
+    usd_range = PLAUSIBLE_USD_RANGE.get(symbol)
+    if usd_range and usd is not None and not usd_range[0] <= usd <= usd_range[1]:
+        return False
+    if usd and toman is not None and not USD_TOMAN_MIN <= toman / usd <= USD_TOMAN_MAX:
+        return False
+    if symbol == "USDT" and toman is not None and not USD_TOMAN_MIN <= toman <= USD_TOMAN_MAX:
+        return False
+    return True
+
+
+def parse_wallex_markets(payload: dict) -> dict[str, dict[str, Any]]:
+    """Toman prices from Wallex's market list; USD comes from each coin's price in USDT."""
+    markets = payload["result"]["symbols"]
+    usdt_toman = _wallex_last_price(markets, "USDT")
+    prices: dict[str, dict[str, Any]] = {}
+    for symbol in STAGE1_SYMBOLS:
+        toman = _wallex_last_price(markets, symbol)
+        if toman is None:
+            continue
+        prices[symbol] = {
+            "usd": toman / usdt_toman if usdt_toman else None,
+            "toman": toman,
+            "change_24h_pct": (markets[f"{symbol}TMN"].get("stats") or {}).get("24h_ch"),
+            "source": "wallex",
+        }
+    return prices
+
+
+def _wallex_last_price(markets: dict, symbol: str) -> float | None:
+    try:
+        price = float(markets[f"{symbol}TMN"]["stats"]["lastPrice"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return price if price > 0 else None
+
+
+def fetch_wallex_prices(
+    session: requests.Session,
+    budget: FetchBudget | None = None,
+) -> dict[str, dict[str, Any]]:
+    budget = budget or FetchBudget()
+    response = session.get(
+        WALLEX_MARKETS_URL,
+        headers={"User-Agent": "Mozilla/5.0"},
+        timeout=budget.clip(REQUEST_TIMEOUT, share=0.5),
+    )
+    response.raise_for_status()
+    return parse_wallex_markets(response.json())
 
 
 def parse_toman_value(raw: str, unit: str | None) -> float:
@@ -231,8 +292,9 @@ def fetch_cryptopricefeed_btc_eth(
 
 def fetch_crypto_prices(usd_toman: float | None = None) -> dict[str, dict[str, Any]]:
     """
-    Fetch stage-1 crypto prices.
-    Primary: arz_247 market post for BTC/ETH/TRX.
+    Fetch stage-1 crypto prices, leaving out any that fail the sanity check.
+    Primary: Wallex market list for all four.
+    Fallback: arz_247 market post for BTC/ETH/TRX when missing from Wallex.
     Fallback: @CryptoPriceFeed for BTC/ETH when missing from arz_247.
     Fallback: ecogold_ir for USDT when missing from arz_247.
     """
@@ -241,9 +303,17 @@ def fetch_crypto_prices(usd_toman: float | None = None) -> dict[str, dict[str, A
     prices: dict[str, dict[str, Any]] = {}
 
     try:
-        prices.update(fetch_arz247_market_prices(session, budget))
+        prices.update(_plausible_prices(fetch_wallex_prices(session, budget)))
     except Exception as e:
-        logger.error(f"Failed to fetch arz_247 crypto prices: {e}")
+        logger.warning(f"Failed to fetch Wallex crypto prices: {e}")
+    if len(prices) == len(STAGE1_SYMBOLS):
+        return prices
+
+    try:
+        for symbol, entry in fetch_arz247_market_prices(session, budget).items():
+            prices.setdefault(symbol, entry)
+    except Exception as e:
+        logger.warning(f"Failed to fetch arz_247 crypto prices: {e}")
 
     missing_feed = [s for s in FEED_FALLBACK_SYMBOLS if s not in prices]
     if missing_feed:
@@ -287,13 +357,39 @@ def fetch_crypto_prices(usd_toman: float | None = None) -> dict[str, dict[str, A
         except Exception as e:
             logger.warning(f"USDT fallback from ecogold_ir failed: {e}")
 
-    return prices
+    return _plausible_prices(prices)
 
 
-DEFAULT_CRYPTO_DB = "gold_bot.db"
+def _plausible_prices(prices: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    kept = {}
+    for symbol, entry in prices.items():
+        if is_plausible_crypto_price(symbol, entry.get("usd"), entry.get("toman")):
+            kept[symbol] = entry
+        else:
+            logger.warning("Skipping implausible %s price: %s", symbol, entry)
+    return kept
 
 
-def save_crypto_price_history(prices: dict, db_path: str = DEFAULT_CRYPTO_DB) -> int:
+
+
+def delete_implausible_crypto_rows(db_path: str | None = None) -> int:
+    """Remove stored prices that fail the sanity check. Returns rows deleted."""
+    from db import connection
+
+    with connection(db_path) as conn:
+        rows = conn.execute(
+            "SELECT id, symbol, usd_price, toman_price FROM crypto_price_history"
+        ).fetchall()
+        bad_ids = [
+            (row_id,)
+            for row_id, symbol, usd, toman in rows
+            if not is_plausible_crypto_price(symbol, usd, toman)
+        ]
+        conn.executemany("DELETE FROM crypto_price_history WHERE id = ?", bad_ids)
+    return len(bad_ids)
+
+
+def save_crypto_price_history(prices: dict, db_path: str | None = None) -> int:
     """Save a snapshot of crypto prices (one row per symbol). Returns rows inserted."""
     if not prices:
         return 0

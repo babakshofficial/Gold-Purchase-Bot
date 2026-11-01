@@ -29,6 +29,43 @@ _REDUNDANT_ROWS_SQL = """
 """
 
 
+def data_freshness_problems(
+    crypto_symbols: tuple[str, ...],
+    *,
+    market_max_age_hours: float = 1,
+    crypto_max_age_hours: float = 6,
+    db_path: str | None = None,
+) -> dict[str, float | None]:
+    """Sources whose newest row is too old, as {source: age in hours, or None if never}."""
+    sources = [
+        ("gold/usd", "SELECT MAX(timestamp) FROM price_history", (), market_max_age_hours),
+        ("metals", "SELECT MAX(timestamp) FROM metals_price_history", (), market_max_age_hours),
+    ]
+    sources += [
+        (
+            symbol,
+            "SELECT MAX(timestamp) FROM crypto_price_history "
+            "WHERE symbol = ? AND toman_price IS NOT NULL",
+            (symbol,),
+            crypto_max_age_hours,
+        )
+        for symbol in crypto_symbols
+    ]
+    problems: dict[str, float | None] = {}
+    with connection(db_path) as conn:
+        for name, sql, params, max_age_hours in sources:
+            newest = conn.execute(sql, params).fetchone()[0]
+            if newest is None:
+                problems[name] = None
+                continue
+            age_hours = conn.execute(
+                "SELECT (julianday('now') - julianday(?)) * 24", (newest,)
+            ).fetchone()[0]
+            if age_hours > max_age_hours:
+                problems[name] = round(age_hours, 1)
+    return problems
+
+
 def count_redundant_price_rows(days: int = 30, db_path: str | None = None) -> int:
     """How many rows downsample_old_price_history would delete."""
     with connection(db_path) as conn:

@@ -2,6 +2,8 @@
 
 from datetime import datetime
 
+from pricing import MESGHAL_GRAMS
+
 
 # ================= BUTTON LABELS =================
 
@@ -96,6 +98,32 @@ STALE_DATA_NOTE = (
     "\n\n⚠️ **توجه:** داده‌ها از آخرین رکورد ذخیره‌شده هستند "
     "و ممکن است کمی قدیمی باشند."
 )
+# For messages sent without parse_mode, where ** would be shown as typed.
+STALE_DATA_NOTE_PLAIN = STALE_DATA_NOTE.replace("**", "")
+CONVERSATION_CANCELLED = "❌ لغو شد."
+TELEGRAM_MESSAGE_LIMIT = 4096
+
+
+def split_message(text: str, limit: int = TELEGRAM_MESSAGE_LIMIT) -> list[str]:
+    """Split at line breaks into pieces Telegram accepts."""
+    chunks: list[str] = []
+    current = ""
+    for line in text.split("\n"):
+        while len(line) > limit:
+            if current:
+                chunks.append(current)
+                current = ""
+            chunks.append(line[:limit])
+            line = line[limit:]
+        candidate = f"{current}\n{line}" if current else line
+        if len(candidate) > limit:
+            chunks.append(current)
+            current = line
+        else:
+            current = candidate
+    if current:
+        chunks.append(current)
+    return chunks
 
 
 def gold_analysis_message(
@@ -120,7 +148,7 @@ def gold_analysis_message(
 ) -> str:
     metals_lines = ""
     if silver_per_gram is not None:
-        mesghal = silver_per_mesghal if silver_per_mesghal is not None else silver_per_gram * 4.6083
+        mesghal = silver_per_mesghal if silver_per_mesghal is not None else silver_per_gram * MESGHAL_GRAMS
         metals_lines += f"🪙 نقره (هر گرم): {silver_per_gram:,.0f} تومان\n"
         metals_lines += f"   └ مثقال: {mesghal:,.0f} تومان\n"
     if copper_per_gram is not None and copper_per_kg is not None:
@@ -132,7 +160,7 @@ def gold_analysis_message(
         f"🕒 زمان: {analysis_time}\n\n"
         "**💰 قیمت‌ها**\n"
         f"🏷 طلا — بازار (هر گرم): {tala:,} تومان\n"
-        f"📊 طلا — بازار (مثقال): {int(tala * 4.6):,} تومان\n"
+        f"📊 طلا — بازار (مثقال): {int(tala * MESGHAL_GRAMS):,} تومان\n"
         f"{metals_lines}"
         f"⚖️ قیمت منصفانه (طلا): {int(fair):,} تومان\n"
         f"📉 اختلاف: {int(var):+,} تومان\n"
@@ -209,6 +237,7 @@ def calc_result(
     amount_toman: int,
     price_per_gram: int,
     grams: float,
+    stale_note: str = "",
 ) -> str:
     return (
         "💰 **نتیجه محاسبه**\n"
@@ -216,6 +245,7 @@ def calc_result(
         f"📥 مبلغ: {amount_toman:,} تومان\n"
         f"🏷 قیمت هر گرم: {price_per_gram:,} تومان\n"
         f"⚖️ معادل طلا: **{grams:.4f} گرم**"
+        f"{stale_note}"
     )
 
 
@@ -281,7 +311,7 @@ def crypto_prices_message(
 ) -> str:
     lines = ["🪙 قیمت لحظه‌ای ارزهای دیجیتال", f"🕒 {fetched_at}"]
     if stale:
-        lines.append(STALE_DATA_NOTE.strip())
+        lines.append(STALE_DATA_NOTE_PLAIN.strip())
     lines.append("")
 
     for symbol in ("BTC", "ETH", "TRX", "USDT"):
@@ -592,9 +622,33 @@ def _pnl_emoji(value: float) -> str:
     return "⚪️"
 
 
-def _format_pnl(value: float, pct: float, currency: str = "تومان") -> str:
+def _format_pnl(value: float | None, pct: float | None, currency: str = "تومان") -> str:
+    if value is None or pct is None:
+        return "⚠️ نامشخص"
     sign = "+" if value >= 0 else ""
-    return f"{_pnl_emoji(value)} {sign}{value:,.0f} {currency} ({sign}{pct:.1f}%)"
+    return f"{_pnl_emoji(value)} {sign}{value:,.0f} {currency} ({pct:+.1f}%)"
+
+
+UNPRICED_ASSET_NAMES = {"silver": "نقره", "copper": "مس"}
+
+
+def unpriced_assets_note(unpriced: list[str] | None) -> str:
+    """Warning that a total leaves out assets with no current price."""
+    if not unpriced:
+        return ""
+    names = "، ".join(
+        UNPRICED_ASSET_NAMES.get(asset) or CRYPTO_NAMES.get(asset, ("", asset))[1]
+        for asset in unpriced
+    )
+    return f"\n\n⚠️ قیمت {names} در دسترس نیست؛ ارزش کل ناقص است و سود/زیان محاسبه نشد."
+
+
+def portfolio_prices_unavailable(unpriced: list[str]) -> str:
+    return (
+        "❌ دارایی ذخیره نشد."
+        f"{unpriced_assets_note(unpriced)}\n"
+        "مبنای سود/زیان باید با قیمت کامل ثبت شود. لطفاً کمی بعد دوباره تلاش کنید."
+    )
 
 
 def _portfolio_crypto_lines(crypto_prices: dict, **amounts: float) -> str:
@@ -623,15 +677,17 @@ def portfolio_view(
     crypto_prices: dict,
     total_toman: float,
     total_usd: float,
-    pnl_toman: float,
-    pnl_usd: float,
-    pnl_pct: float,
+    pnl_toman: float | None,
+    pnl_usd: float | None,
+    pnl_pct: float | None,
     tala_price: int,
     usd_toman: float,
     silver_price: float | None,
     copper_price_kg: float | None,
     updated_at: str | None,
     stale_note: str = "",
+    pnl_usd_pct: float | None = None,
+    unpriced: list[str] | None = None,
 ) -> str:
     gold_value_toman = gold_grams * tala_price
     silver_value = (silver_grams * silver_price) if silver_price else 0
@@ -673,12 +729,13 @@ def portfolio_view(
         f"🌐 ${total_usd:,.2f}\n\n"
         "**📈 سود/زیان (از زمان ثبت)**\n"
         f"{_format_pnl(pnl_toman, pnl_pct)}\n"
-        f"{_format_pnl(pnl_usd, pnl_pct, '$')}\n\n"
+        f"{_format_pnl(pnl_usd, pnl_usd_pct, '$')}\n\n"
         f"🏷 قیمت طلا: {tala_price:,} تومان/گرم\n"
         f"{price_footer}"
         f"💵 دلار: {usd_toman:,.0f} تومان\n"
         f"{updated_line}"
         f"{stale_note}"
+        f"{unpriced_assets_note(unpriced)}"
         "\nبرای به‌روزرسانی دارایی‌ها دکمه «به‌روزرسانی» را بزنید."
     )
 
@@ -697,12 +754,13 @@ def portfolio_daily_report(
     crypto_prices: dict,
     total_toman: float,
     total_usd: float,
-    pnl_toman: float,
-    pnl_pct: float,
+    pnl_toman: float | None,
+    pnl_pct: float | None,
     tala_price: int,
     usd_toman: float,
     silver_price: float | None,
     copper_price_kg: float | None,
+    unpriced: list[str] | None = None,
 ) -> str:
     gold_value_toman = gold_grams * tala_price
     silver_value = (silver_grams * silver_price) if silver_price else 0
@@ -736,6 +794,7 @@ def portfolio_daily_report(
         "**📈 سود/زیان (از زمان ثبت)**\n"
         f"{_format_pnl(pnl_toman, pnl_pct)}\n\n"
         f"{price_lines}"
+        f"{unpriced_assets_note(unpriced)}"
     )
 
 
@@ -783,8 +842,8 @@ def about_message(usd_channel: str, gold_channel: str, crypto_channel: str = "ar
         "با مدل یادگیری ماشین قیمت آینده را پیش‌بینی می‌کند و توصیه فارسی ارائه می‌دهد.\n\n"
         "**منابع قیمت:**\n"
         f"• دلار (فردایی تهران): @{usd_channel}\n"
-        f"• طلا، اونس و تتر: @{gold_channel}\n"
-        f"• ارزهای دیجیتال: @{crypto_channel} (پشتیبان BTC/ETH: @CryptoPriceFeed)\n\n"
+        f"• طلا و اونس: @{gold_channel}\n"
+        f"• ارزهای دیجیتال: والکس (پشتیبان: @{crypto_channel} و @CryptoPriceFeed)\n\n"
         "**سازنده:** @b4bak"
     )
 
@@ -859,7 +918,7 @@ def model_metrics_message(metrics: dict) -> str:
         if not isinstance(m, dict):
             continue
         lines.append(
-            f"• {hor}: MAE={m.get('mae', 0):,.0f} | "
+            f"• {hor}: MAE={m.get('mae', 0):.2f}% | "
             f"MAPE={m.get('mape', 0):.1f}% | backend={m.get('backend', '?')}"
         )
     return "\n".join(lines)
@@ -968,11 +1027,6 @@ CRYPTO_TELEGRAM_TIMEOUT = (
     "⚠️ ارسال به تلگرام طول کشید (شبکه/پروکسی).\n"
     "لطفاً چند ثانیه بعد دوباره «🔄 به‌روزرسانی» را بزنید."
 )
-CRYPTO_LOADING = "⏳ در حال دریافت قیمت ارزهای دیجیتال…"
-CRYPTO_TELEGRAM_TIMEOUT = (
-    "⚠️ ارسال به تلگرام طول کشید (شبکه/پروکسی).\n"
-    "لطفاً چند ثانیه بعد دوباره «🔄 به‌روزرسانی» را بزنید."
-)
 ERROR_NO_DATA = "❌ داده‌ای برای نمایش وجود ندارد."
 ERROR_INVALID_NUMBER = "❌ لطفاً یک عدد معتبر وارد کنید."
 ERROR_POSITIVE_NUMBER = "❌ مقدار باید بزرگ‌تر از صفر باشد."
@@ -1066,6 +1120,14 @@ def admin_users_message(
         f"🔕 اعلان غیرفعال: {notif_off}\n"
         f"📊 نرخ فعال‌سازی: {rate:.1f}%"
     )
+
+
+def data_freshness_alert(problems: list[str]) -> str:
+    return "⚠️ داده‌ها به‌روز نمی‌شوند:\n" + "\n".join(f"• {p}" for p in problems)
+
+
+def data_freshness_recovered(sources: list[str]) -> str:
+    return "✅ داده‌ها دوباره به‌روز می‌شوند:\n" + "\n".join(f"• {s}" for s in sources)
 
 
 def admin_health_check(status_lines: list[str]) -> str:

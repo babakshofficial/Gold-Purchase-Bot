@@ -3,12 +3,10 @@ import pytz
 import logging
 import requests
 import asyncio
-import sqlite3
 import datetime
 from datetime import datetime, timedelta, time, timezone
 from bs4 import BeautifulSoup
 import telegram.error
-from dotenv import load_dotenv
 from telegram.helpers import escape_markdown
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
@@ -18,6 +16,7 @@ from telegram.ext import (
     ConversationHandler,
     MessageHandler,
     CallbackQueryHandler,
+    TypeHandler,
     filters
 )
 from telegram.request import HTTPXRequest
@@ -60,6 +59,7 @@ from plotting import (
     generate_prediction_chart,
 )
 setup_matplotlib_persian()
+from dataclasses import replace
 from io import BytesIO
 import numpy as np 
 from telegram.helpers import escape_markdown 
@@ -69,10 +69,17 @@ from crypto_fetch import (
     CRYPTO_CHANNEL_USERNAME,
     STAGE1_SYMBOLS,
     fetch_crypto_prices,
-    save_crypto_price_history,
+)
+import config
+from db import (
+    DEFAULT_BUY_THRESHOLD,
+    DEFAULT_SIGNIFICANT_MOVE_THRESHOLD,
+    DEFAULT_WAIT_THRESHOLD,
+    backup_database,
+    init_schema,
+    resolve_db_path,
 )
 from db import connect as db_connect
-from db import resolve_db_path
 from gold_fetch import (
     GOLD_CHANNEL_URL,
     GOLD_CHANNEL_USERNAME,
@@ -100,6 +107,7 @@ from predictor import (
     get_training_status,
     train_and_save,
     clear_models,
+    TrainingBusyError,
 )
 from goal_engine import compute_signal, GOAL_LABELS_FA, RISK_LABELS_FA, GOALS, RISKS
 from advisor import get_persian_advice
@@ -115,7 +123,7 @@ from changelog import (
     mark_prompted,
     mark_skipped,
 )
-from pricing import fair_gold_price
+from pricing import fair_gold_price, parse_amount, parse_whole_amount
 from alert_policy import (
     ALERT_COOLDOWN,
     market_transition,
@@ -124,6 +132,7 @@ from alert_policy import (
 )
 from price_store import (
     count_redundant_price_rows,
+    data_freshness_problems,
     downsample_old_price_history,
     save_market_snapshot,
 )
@@ -131,10 +140,9 @@ from logging_config import setup_logging
 from time_utils import tehran_day_window, to_db_timestamp
 from update_processing import PerUserUpdateProcessor
 from signals import analyze_market, determine_verdict
-from market_indicators import calculate_market_indicators, trend_label_fa
+from market_indicators import RSI_LOOKBACK_HOURS, calculate_market_indicators, trend_label_fa
 from price_outliers import delete_price_outliers, detect_price_outliers, format_outlier_summary
 
-load_dotenv()
 # ================= LOGGING =================
 setup_logging()
 logger = logging.getLogger("gold_bot")
@@ -155,8 +163,15 @@ DB_PRICE_FALLBACK_MAX_AGE_HOURS = 24
 ALERT_MAX_POST_AGE_SEC = 14 * 3600
 MAX_CONCURRENT_UPDATES = 16
 PRICE_DOWNSAMPLE_AFTER_DAYS = 30
-DEFAULT_BUY_THRESHOLD = 100_000
-DEFAULT_WAIT_THRESHOLD = 500_000
+# Crawler rows this recent are as good as a new scrape.
+RECENT_ROW_MAX_AGE_MIN = 15
+# Stored crypto prices older than this count as unavailable.
+CRYPTO_DB_FALLBACK_MAX_AGE_HOURS = 48
+# Forecasts have not beaten a coin flip, so alerts follow the fair-price thresholds.
+ML_ALERTS_ENABLED = False
+CONVERSATION_TIMEOUT_SEC = 15 * 60
+MONITOR_INTERVAL_SEC = 30 * 60
+FRESHNESS_CHECK_INTERVAL_SEC = 30 * 60
 ASK_AMOUNT = 1
 ASK_BROADCAST = 2
 ASK_DB_ACTION = 3
@@ -200,7 +215,7 @@ PORTFOLIO_SETUP_STEPS = (
         "portfolio_key": "gold_grams",
         "state": ASK_PORTFOLIO_GOLD,
         "prompt": msg.portfolio_prompt_gold,
-        "parser": float,
+        "parser": parse_amount,
     },
     {
         "step_id": "silver",
@@ -208,7 +223,7 @@ PORTFOLIO_SETUP_STEPS = (
         "portfolio_key": "silver_grams",
         "state": ASK_PORTFOLIO_SILVER,
         "prompt": msg.portfolio_prompt_silver,
-        "parser": float,
+        "parser": parse_amount,
     },
     {
         "step_id": "copper",
@@ -216,7 +231,7 @@ PORTFOLIO_SETUP_STEPS = (
         "portfolio_key": "copper_kg",
         "state": ASK_PORTFOLIO_COPPER,
         "prompt": msg.portfolio_prompt_copper,
-        "parser": float,
+        "parser": parse_amount,
     },
     {
         "step_id": "toman",
@@ -224,7 +239,7 @@ PORTFOLIO_SETUP_STEPS = (
         "portfolio_key": "cash_toman",
         "state": ASK_PORTFOLIO_TOMAN,
         "prompt": msg.portfolio_prompt_toman,
-        "parser": int,
+        "parser": parse_whole_amount,
     },
     {
         "step_id": "usd",
@@ -232,7 +247,7 @@ PORTFOLIO_SETUP_STEPS = (
         "portfolio_key": "cash_usd",
         "state": ASK_PORTFOLIO_USD,
         "prompt": msg.portfolio_prompt_usd,
-        "parser": float,
+        "parser": parse_amount,
     },
     {
         "step_id": "btc",
@@ -240,7 +255,7 @@ PORTFOLIO_SETUP_STEPS = (
         "portfolio_key": "crypto_btc",
         "state": ASK_PORTFOLIO_BTC,
         "prompt": msg.portfolio_prompt_btc,
-        "parser": float,
+        "parser": parse_amount,
     },
     {
         "step_id": "eth",
@@ -248,7 +263,7 @@ PORTFOLIO_SETUP_STEPS = (
         "portfolio_key": "crypto_eth",
         "state": ASK_PORTFOLIO_ETH,
         "prompt": msg.portfolio_prompt_eth,
-        "parser": float,
+        "parser": parse_amount,
     },
     {
         "step_id": "trx",
@@ -256,7 +271,7 @@ PORTFOLIO_SETUP_STEPS = (
         "portfolio_key": "crypto_trx",
         "state": ASK_PORTFOLIO_TRX,
         "prompt": msg.portfolio_prompt_trx,
-        "parser": float,
+        "parser": parse_amount,
     },
     {
         "step_id": "usdt",
@@ -264,7 +279,7 @@ PORTFOLIO_SETUP_STEPS = (
         "portfolio_key": "crypto_usdt",
         "state": ASK_PORTFOLIO_USDT,
         "prompt": msg.portfolio_prompt_usdt,
-        "parser": float,
+        "parser": parse_amount,
     },
 )
 
@@ -287,116 +302,6 @@ NAV_ADMIN_EXPORT = "admin_export"
 NAV_ADMIN_BROADCAST = "admin_broadcast_menu"
 NAV_ADMIN_ML = "admin_ml"
 # ================= DATABASE =================
-def init_db():
-    conn = db_connect()
-    c = conn.cursor()
-    c.execute(f'''CREATE TABLE IF NOT EXISTS users (
-        user_id INTEGER PRIMARY KEY,
-        username TEXT,
-        first_name TEXT,
-        notifications INTEGER DEFAULT 1,
-        buy_threshold INTEGER DEFAULT {DEFAULT_BUY_THRESHOLD},
-        wait_threshold INTEGER DEFAULT {DEFAULT_WAIT_THRESHOLD},
-        significant_move_threshold INTEGER DEFAULT 700000, -- Add this new column
-        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-    )''')
-    c.execute('''CREATE TABLE IF NOT EXISTS price_history (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-        tala_price INTEGER,
-        usd_price REAL, -- This was the raw USD price in Toman fetched from the channel
-        ounce_price REAL, -- This was the raw Ounce price in USD fetched from the channel
-        fair_price REAL,
-        difference REAL
-    )''')
-    try:
-        c.execute('ALTER TABLE price_history ADD COLUMN usd_raw_toman REAL')
-    except sqlite3.OperationalError:
-        pass
-    try:
-        c.execute('ALTER TABLE price_history ADD COLUMN ounce_raw_usd REAL')
-    except sqlite3.OperationalError:
-        pass
-
-    c.execute('''CREATE TABLE IF NOT EXISTS metals_price_history (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-        gold_price REAL,
-        silver_price REAL,
-        copper_price REAL,
-        source TEXT
-    )''')
-
-    _migrate_users_columns(c)
-
-    conn.commit()
-    conn.close()
-
-def _migrate_users_columns(c):
-    """Add columns that may be missing from older databases."""
-    migrations = [
-        'ALTER TABLE users ADD COLUMN notification_flags INTEGER DEFAULT 1',
-        'ALTER TABLE users ADD COLUMN significant_move_threshold INTEGER DEFAULT 700000',
-        'ALTER TABLE users ADD COLUMN gold_grams REAL DEFAULT NULL',
-        'ALTER TABLE users ADD COLUMN silver_grams REAL DEFAULT 0',
-        'ALTER TABLE users ADD COLUMN copper_kg REAL DEFAULT 0',
-        'ALTER TABLE users ADD COLUMN cash_toman INTEGER DEFAULT 0',
-        'ALTER TABLE users ADD COLUMN cash_usd REAL DEFAULT 0',
-        'ALTER TABLE users ADD COLUMN crypto_btc REAL DEFAULT 0',
-        'ALTER TABLE users ADD COLUMN crypto_eth REAL DEFAULT 0',
-        'ALTER TABLE users ADD COLUMN crypto_trx REAL DEFAULT 0',
-        'ALTER TABLE users ADD COLUMN crypto_usdt REAL DEFAULT 0',
-        'ALTER TABLE users ADD COLUMN baseline_gold_price INTEGER DEFAULT NULL',
-        'ALTER TABLE users ADD COLUMN baseline_silver_price INTEGER DEFAULT NULL',
-        'ALTER TABLE users ADD COLUMN baseline_copper_price INTEGER DEFAULT NULL',
-        'ALTER TABLE users ADD COLUMN baseline_usd_toman REAL DEFAULT NULL',
-        'ALTER TABLE users ADD COLUMN baseline_total_toman INTEGER DEFAULT NULL',
-        'ALTER TABLE users ADD COLUMN baseline_total_usd REAL DEFAULT NULL',
-        'ALTER TABLE users ADD COLUMN portfolio_updated_at TIMESTAMP DEFAULT NULL',
-        'ALTER TABLE users ADD COLUMN invest_goal TEXT DEFAULT NULL',
-        'ALTER TABLE users ADD COLUMN risk_profile TEXT DEFAULT NULL',
-        'ALTER TABLE users ADD COLUMN alert_market_observed TEXT',
-        'ALTER TABLE users ADD COLUMN alert_market_sent_kind TEXT',
-        'ALTER TABLE users ADD COLUMN alert_market_sent_at TEXT',
-        'ALTER TABLE users ADD COLUMN alert_sig_observed TEXT',
-        'ALTER TABLE users ADD COLUMN alert_sig_sent_side TEXT',
-        'ALTER TABLE users ADD COLUMN alert_sig_sent_at TEXT',
-    ]
-    for sql in migrations:
-        try:
-            c.execute(sql)
-        except sqlite3.OperationalError:
-            pass
-
-    price_history_migrations = [
-        'ALTER TABLE price_history ADD COLUMN source TEXT DEFAULT "bot"',
-        'ALTER TABLE price_history ADD COLUMN rsi REAL',
-        'ALTER TABLE price_history ADD COLUMN volatility REAL',
-        'ALTER TABLE price_history ADD COLUMN trend TEXT',
-    ]
-    for sql in price_history_migrations:
-        try:
-            c.execute(sql)
-        except sqlite3.OperationalError:
-            pass
-
-    c.execute('''CREATE TABLE IF NOT EXISTS crypto_price_history (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-        symbol TEXT NOT NULL,
-        usd_price REAL,
-        toman_price REAL,
-        change_24h_pct REAL,
-        source TEXT
-    )''')
-    try:
-        c.execute(
-            'CREATE INDEX IF NOT EXISTS idx_crypto_symbol_ts ON crypto_price_history (symbol, timestamp)'
-        )
-    except sqlite3.OperationalError:
-        pass
-
-init_db()
 def add_or_update_user(user_id, username, first_name):
     conn = db_connect()
     c = conn.cursor()
@@ -408,7 +313,7 @@ def add_or_update_user(user_id, username, first_name):
     else:
         c.execute('''INSERT INTO users (user_id, username, first_name, notifications, notification_flags, buy_threshold, wait_threshold, significant_move_threshold)
                      VALUES (?, ?, ?, 1, ?, ?, ?, ?)''',
-                  (user_id, username, first_name, DEFAULT_NOTIFICATION_FLAGS, DEFAULT_BUY_THRESHOLD, DEFAULT_WAIT_THRESHOLD, 700000)) 
+                  (user_id, username, first_name, DEFAULT_NOTIFICATION_FLAGS, DEFAULT_BUY_THRESHOLD, DEFAULT_WAIT_THRESHOLD, DEFAULT_SIGNIFICANT_MOVE_THRESHOLD)) 
     conn.commit()
     conn.close()
 
@@ -437,7 +342,7 @@ def get_user_settings(user_id):
         'notification_flags': DEFAULT_NOTIFICATION_FLAGS,
         'buy_threshold': DEFAULT_BUY_THRESHOLD,
         'wait_threshold': DEFAULT_WAIT_THRESHOLD,
-        'significant_move_threshold': 700000,
+        'significant_move_threshold': DEFAULT_SIGNIFICANT_MOVE_THRESHOLD,
         'invest_goal': None,
         'risk_profile': None,
     }
@@ -578,8 +483,33 @@ def get_users_with_portfolio_notifications():
     conn.close()
     return results
 
+def recent_market_prices():
+    """(tala, ounce, usd) from a crawler row saved in the last few minutes, if any."""
+    conn = db_connect()
+    try:
+        row = conn.execute(
+            """SELECT tala_price, ounce_price, usd_price FROM price_history
+               WHERE source = 'crawler' AND timestamp >= datetime('now', ?)
+               ORDER BY timestamp DESC LIMIT 1""",
+            (f"-{RECENT_ROW_MAX_AGE_MIN} minutes",),
+        ).fetchone()
+    finally:
+        conn.close()
+    if row and is_plausible_market_prices(row[0], row[2], row[1]):
+        return row
+    return None
+
+
+def recent_metals_prices() -> MetalsPrices | None:
+    recent = last_metals_from_db(max_age_hours=RECENT_ROW_MAX_AGE_MIN / 60)
+    return replace(recent, stale=False) if recent else None
+
+
 def fetch_current_prices():
-    """Fetch live prices or fall back to latest DB record."""
+    """Latest prices: a recent crawler row, a live scrape, or a stored row marked stale."""
+    recent = recent_market_prices()
+    if recent:
+        return (*recent, False)
     try:
         tala, ounce = fetch_and_parse_gold()
         usd_toman, usd_stale = fetch_usd_with_freshness()
@@ -634,22 +564,45 @@ def _portfolio_totals(portfolio, tala_price, usd_toman, crypto_prices, metals=No
     return total_toman, total_usd
 
 
+def unpriced_assets(portfolio, crypto_prices=None, metals=None) -> list[str]:
+    """Held assets with no current price; totals that include them would be too low."""
+    crypto_prices = crypto_prices or {}
+    missing = [
+        symbol
+        for symbol in STAGE1_SYMBOLS
+        if (portfolio.get(f"crypto_{symbol.lower()}") or 0) > 0
+        and not (crypto_prices.get(symbol) or {}).get("toman")
+    ]
+    if not metals:
+        if (portfolio.get('silver_grams') or 0) > 0:
+            missing.append("silver")
+        if (portfolio.get('copper_kg') or 0) > 0:
+            missing.append("copper")
+    return missing
+
+
 def calculate_portfolio_values(portfolio, tala_price, usd_toman, crypto_prices=None, metals=None):
     total_toman, total_usd = _portfolio_totals(
         portfolio, tala_price, usd_toman, crypto_prices, metals
     )
-    baseline_toman = portfolio['baseline_total_toman'] or 0
-    baseline_usd = portfolio['baseline_total_usd'] or 0
-    pnl_toman = total_toman - baseline_toman
-    pnl_usd = total_usd - baseline_usd
-    pnl_pct = (pnl_toman / baseline_toman * 100) if baseline_toman else 0
-    return {
+    unpriced = unpriced_assets(portfolio, crypto_prices, metals)
+    values = {
         'total_toman': total_toman,
         'total_usd': total_usd,
-        'pnl_toman': pnl_toman,
-        'pnl_usd': pnl_usd,
-        'pnl_pct': pnl_pct,
+        'pnl_toman': None,
+        'pnl_usd': None,
+        'pnl_pct': None,
+        'pnl_usd_pct': None,
+        'unpriced': unpriced,
     }
+    baseline_toman = portfolio['baseline_total_toman']
+    baseline_usd = portfolio['baseline_total_usd']
+    if not unpriced and baseline_toman and baseline_usd:
+        values['pnl_toman'] = total_toman - baseline_toman
+        values['pnl_usd'] = total_usd - baseline_usd
+        values['pnl_pct'] = values['pnl_toman'] / baseline_toman * 100
+        values['pnl_usd_pct'] = values['pnl_usd'] / baseline_usd * 100
+    return values
 
 
 def fetch_portfolio_market_prices():
@@ -665,7 +618,7 @@ def fetch_portfolio_market_prices():
     metals = None
     metals_stale = True
     try:
-        metals = fetch_metals_prices(
+        metals = recent_metals_prices() or fetch_metals_prices(
             timeout=(REQUEST_CONNECT_TIMEOUT, REQUEST_READ_TIMEOUT),
             persist=True,
         )
@@ -680,7 +633,7 @@ def fetch_portfolio_market_prices():
 def fetch_metals_for_display() -> tuple[MetalsPrices, bool]:
     """Metals prices for analysis, calc, and portfolio (persist on successful live fetch)."""
     try:
-        metals = fetch_metals_prices(
+        metals = recent_metals_prices() or fetch_metals_prices(
             timeout=(REQUEST_CONNECT_TIMEOUT, REQUEST_READ_TIMEOUT),
             persist=True,
         )
@@ -721,6 +674,8 @@ def _portfolio_view_message(portfolio, tala_price, usd_toman, crypto_prices, met
         copper_price_kg=copper_price_kg,
         updated_at=portfolio.get("portfolio_updated_at"),
         stale_note=stale_note,
+        pnl_usd_pct=values["pnl_usd_pct"],
+        unpriced=values["unpriced"],
     )
 
 def update_user_settings(user_id, notifications=None, notification_flags=None, buy_threshold=None, wait_threshold=None, significant_move_threshold=None): 
@@ -757,7 +712,7 @@ def get_crypto_price_history(symbol: str, start_time: str, end_time: str):
     c.execute(
         '''SELECT timestamp, toman_price, usd_price, change_24h_pct, source
            FROM crypto_price_history
-           WHERE symbol = ? AND timestamp BETWEEN ? AND ?
+           WHERE symbol = ? AND toman_price IS NOT NULL AND timestamp BETWEEN ? AND ?
            ORDER BY timestamp ASC''',
         (symbol, to_db_timestamp(start_time), to_db_timestamp(end_time)),
     )
@@ -766,8 +721,8 @@ def get_crypto_price_history(symbol: str, start_time: str, end_time: str):
     return results
 
 
-def get_latest_crypto_prices() -> dict:
-    """Latest stored price per symbol."""
+def get_latest_crypto_prices(max_age_hours: float = CRYPTO_DB_FALLBACK_MAX_AGE_HOURS) -> dict:
+    """Latest stored Toman price per symbol, if recent enough."""
     conn = db_connect()
     c = conn.cursor()
     result = {}
@@ -775,9 +730,10 @@ def get_latest_crypto_prices() -> dict:
         c.execute(
             '''SELECT usd_price, toman_price, change_24h_pct, source, timestamp
                FROM crypto_price_history
-               WHERE symbol = ?
+               WHERE symbol = ? AND toman_price IS NOT NULL
+                 AND timestamp >= datetime('now', ?)
                ORDER BY timestamp DESC LIMIT 1''',
-            (symbol,),
+            (symbol, f"-{float(max_age_hours)} hours"),
         )
         row = c.fetchone()
         if row:
@@ -793,23 +749,28 @@ def get_latest_crypto_prices() -> dict:
 
 
 def fetch_current_crypto_prices():
-    """Fetch live crypto prices or fall back to latest DB records."""
-    usd_toman = None
-    try:
-        usd_toman = fetch_and_parse_usd()
-    except Exception:
-        logger.warning("No USD rate available for crypto conversion")
+    """Recent crawler rows, else a live fetch with any gaps filled from stored rows.
 
+    Returns (prices, is_stale); is_stale is True when any price came from an older row.
+    """
+    recent = get_latest_crypto_prices(max_age_hours=RECENT_ROW_MAX_AGE_MIN / 60)
+    if all(symbol in recent for symbol in STAGE1_SYMBOLS):
+        return recent, False
+
+    prices = {}
     try:
-        prices = fetch_crypto_prices(usd_toman=usd_toman)
-        if prices:
-            return prices, False
+        prices = fetch_crypto_prices(usd_toman=last_plausible_usd_from_db())
     except Exception:
         logger.exception("Live crypto fetch failed")
 
+    stale = False
     latest = get_latest_crypto_prices()
-    if latest:
-        return latest, True
+    for symbol, entry in latest.items():
+        if not (prices.get(symbol) or {}).get("toman"):
+            prices[symbol] = entry
+            stale = True
+    if prices:
+        return prices, stale
     raise RuntimeError("No crypto price data available")
 
 
@@ -867,10 +828,12 @@ def get_difference_series_for_analysis(hours=TREND_HOURS, fallback_limit=30):
 def get_price_history_for_analysis_bot(hours=TREND_HOURS, current_difference=None):
     """RSI / volatility / trend from DB history plus the live gap for this /gold run."""
     diffs = get_difference_series_for_analysis(hours)
+    rsi_history = get_difference_series_for_analysis(RSI_LOOKBACK_HOURS)
     if current_difference is not None:
         diffs = diffs + [float(current_difference)]
+        rsi_history = rsi_history + [float(current_difference)]
 
-    metrics = calculate_market_indicators(diffs)
+    metrics = calculate_market_indicators(diffs, rsi_history)
     trend_str = trend_label_fa(str(metrics["trend"]))
     rsi = metrics["rsi"]
     vol = metrics["volatility"]
@@ -963,15 +926,6 @@ def get_recent_users(days=7):
     c = conn.cursor()
     c.execute('''SELECT COUNT(*) FROM users
                  WHERE created_at >= datetime('now', '-' || ? || ' days')''', (days,))
-    count = c.fetchone()[0]
-    conn.close()
-    return count
-
-def get_active_users(days=7):
-    """Get count of users who have used the bot recently (simplified - based on notifications)"""
-    conn = db_connect()
-    c = conn.cursor()
-    c.execute('SELECT COUNT(*) FROM users WHERE notifications = 1')
     count = c.fetchone()[0]
     conn.close()
     return count
@@ -1082,10 +1036,6 @@ def fetch_usd_with_freshness(max_post_age_sec: float = MAX_POST_AGE_SEC) -> tupl
         logger.info("Using last plausible USD from DB: %s Toman", fallback)
         return fallback, True
     raise RuntimeError("No plausible USD price available")
-
-
-def fetch_and_parse_usd():
-    return fetch_usd_with_freshness()[0]
 
 
 def fetch_live_gold_usd(*, for_alerts: bool = False):
@@ -1511,7 +1461,7 @@ async def audit_log(context: ContextTypes.DEFAULT_TYPE, user_id, username, comma
     msg_text = (
         "📨 Interaction Log\n"
         f"👤 User: {username_display} ({user_id})\n"
-        f"⏰ Time: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
+        f"⏰ Time: {datetime.now(TEHRAN_TZ).strftime('%Y-%m-%d %H:%M:%S')}\n"
         f"📥 Command/Action: {command}\n"
         f"📤 Response Summary: {response_summary[:1000]}"
     )
@@ -1956,7 +1906,12 @@ async def gold_analysis(update: Update, context: ContextTypes.DEFAULT_TYPE, quer
     settings = get_user_settings(user.id)
     try:
         try:
-            tala, ounce, usd_toman, stale = await asyncio.to_thread(fetch_current_prices)
+            recent = recent_market_prices()
+            if recent:
+                tala, ounce, usd_toman = recent
+                stale = False
+            else:
+                tala, ounce, usd_toman, stale = await asyncio.to_thread(fetch_current_prices)
             logger.info(
                 "Gold analysis prices Tala=%s Ounce=%s USD=%s stale=%s",
                 tala,
@@ -1983,8 +1938,8 @@ async def gold_analysis(update: Update, context: ContextTypes.DEFAULT_TYPE, quer
         rsi_str = trend_info.get('rsi', 'N/A')
         volatility_str = trend_info.get('volatility', 'N/A')
 
-        # A stale row saved under a new timestamp would later pass as fresh data.
-        if not stale:
+        # A stale or recent row saved under a new timestamp would later pass as fresh data.
+        if not stale and not recent:
             save_price_history(tala, usd_toman, ounce, fair, var)
 
         silver_per_gram = None
@@ -2007,7 +1962,7 @@ async def gold_analysis(update: Update, context: ContextTypes.DEFAULT_TYPE, quer
 
         response = msg.gold_analysis_message(
             emoji=emoji,
-            analysis_time=datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+            analysis_time=datetime.now(TEHRAN_TZ).strftime('%Y-%m-%d %H:%M:%S'),
             tala=tala,
             fair=fair,
             var=var,
@@ -2051,10 +2006,10 @@ async def gold_analysis(update: Update, context: ContextTypes.DEFAULT_TYPE, quer
         await processing_msg.edit_text(msg.ERROR_FETCH, reply_markup=kb_back(NAV_MAIN))
 
 
-async def _send_prediction_bundle(context, chat_id, prediction, caption_extra: str = ""):
+async def _send_prediction_bundle(context, chat_id, prediction, *, stale: bool = False):
     text = msg.predict_message(prediction)
-    if caption_extra:
-        text = caption_extra + "\n" + text
+    if stale:
+        text += msg.STALE_DATA_NOTE
     chart = None
     try:
         tail = daily_history_tail(days=30)
@@ -2065,14 +2020,10 @@ async def _send_prediction_bundle(context, chat_id, prediction, caption_extra: s
         await context.bot.send_photo(
             chat_id=chat_id,
             photo=chart,
-            caption=text[:1024],
+            caption=text,
             parse_mode="Markdown",
             reply_markup=kb_back(NAV_MAIN),
         )
-        if len(text) > 1024:
-            await context.bot.send_message(
-                chat_id, text[1024:], parse_mode="Markdown", reply_markup=kb_back(NAV_MAIN)
-            )
     else:
         await context.bot.send_message(
             chat_id, text, parse_mode="Markdown", reply_markup=kb_back(NAV_MAIN)
@@ -2093,15 +2044,17 @@ async def predict_command(update: Update, context: ContextTypes.DEFAULT_TYPE, qu
     processing = await context.bot.send_message(chat_id, msg.PROCESSING)
     try:
         try:
-            tala, ounce, usd = await asyncio.to_thread(fetch_live_gold_usd)
+            tala, ounce, usd, stale = await asyncio.to_thread(fetch_current_prices)
         except Exception:
-            tala = ounce = usd = None
+            logger.warning("No usable prices for a forecast", exc_info=True)
+            await processing.edit_text(msg.ERROR_FETCH, reply_markup=kb_back(NAV_MAIN))
+            return
         prediction = predict_future(live_tala=tala, live_usd=usd, live_ounce=ounce)
         if not prediction.get("model_ready"):
             await processing.edit_text(msg.PREDICT_MODELS_MISSING, reply_markup=kb_back(NAV_MAIN))
             return
         await delete_message_safe(processing)
-        await _send_prediction_bundle(context, chat_id, prediction)
+        await _send_prediction_bundle(context, chat_id, prediction, stale=stale)
         await audit_log(context, user.id, user.username, "/predict", "Prediction sent")
     except Exception:
         logger.exception("predict_command failed")
@@ -2188,9 +2141,11 @@ async def advise_command(update: Update, context: ContextTypes.DEFAULT_TYPE, que
     processing = await context.bot.send_message(chat_id, msg.PROCESSING)
     try:
         try:
-            tala, ounce, usd = await asyncio.to_thread(fetch_live_gold_usd)
+            tala, ounce, usd, stale = await asyncio.to_thread(fetch_current_prices)
         except Exception:
-            tala = ounce = usd = None
+            logger.warning("No usable prices for a forecast", exc_info=True)
+            await processing.edit_text(msg.ERROR_FETCH, reply_markup=kb_back(NAV_MAIN))
+            return
         prediction = predict_future(live_tala=tala, live_usd=usd, live_ounce=ounce)
         if not prediction.get("model_ready"):
             await processing.edit_text(msg.PREDICT_MODELS_MISSING, reply_markup=kb_back(NAV_MAIN))
@@ -2217,15 +2172,16 @@ async def advise_command(update: Update, context: ContextTypes.DEFAULT_TYPE, que
             signal=signal_info["signal"],
             portfolio=port_snip,
         )
-        header = msg.advise_header(signal_info)
-        full_text = f"{header}\n{advice}\n\n⚠️ مسئولیت تصمیم با شماست."
-
         await delete_message_safe(processing)
-        await _send_prediction_bundle(context, chat_id, prediction, caption_extra=full_text[:900])
-        if len(full_text) > 900:
-            await context.bot.send_message(
-                chat_id, full_text, parse_mode="Markdown", reply_markup=kb_back(NAV_MAIN)
-            )
+        await _send_prediction_bundle(context, chat_id, prediction, stale=stale)
+        await context.bot.send_message(
+            chat_id, msg.advise_header(signal_info), parse_mode="Markdown"
+        )
+        # Model-written text is sent plain: stray * or _ would make Telegram reject Markdown.
+        chunks = msg.split_message(f"{advice}\n\n⚠️ مسئولیت تصمیم با شماست.")
+        for chunk in chunks[:-1]:
+            await context.bot.send_message(chat_id, chunk)
+        await context.bot.send_message(chat_id, chunks[-1], reply_markup=kb_back(NAV_MAIN))
         await audit_log(
             context, user.id, user.username, "/advise", f"Signal {signal_info['signal']}"
         )
@@ -2425,7 +2381,7 @@ async def send_crypto_prices(context: ContextTypes.DEFAULT_TYPE, chat_id: int, r
         return
 
     missing = [s for s in STAGE1_SYMBOLS if s not in prices]
-    fetched_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    fetched_at = datetime.now(TEHRAN_TZ).strftime("%Y-%m-%d %H:%M:%S")
     text = msg.crypto_prices_message(prices, fetched_at, stale=stale, missing=missing or None)
     markup = reply_markup or crypto_menu_keyboard()
     try:
@@ -2474,7 +2430,7 @@ async def crypto_refresh(update: Update, context: ContextTypes.DEFAULT_TYPE, que
         return
 
     missing = [s for s in STAGE1_SYMBOLS if s not in prices]
-    fetched_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    fetched_at = datetime.now(TEHRAN_TZ).strftime("%Y-%m-%d %H:%M:%S")
     text = msg.crypto_prices_message(prices, fetched_at, stale=stale, missing=missing or None)
     try:
         await query.edit_message_text(text, reply_markup=crypto_menu_keyboard())
@@ -2543,24 +2499,6 @@ async def show_crypto_chart(update: Update, context: ContextTypes.DEFAULT_TYPE, 
         caption=caption,
         reply_markup=kb_back(NAV_CRYPTO),
     )
-
-
-def persist_crypto_snapshots():
-    """Fetch and store crypto prices (non-blocking helper for scheduled job)."""
-    try:
-        usd_toman = None
-        try:
-            usd_toman = fetch_and_parse_usd()
-        except Exception:
-            pass
-        prices = fetch_crypto_prices(usd_toman=usd_toman)
-        if prices:
-            save_crypto_price_history(prices)
-            logger.info(f"Saved crypto snapshot: {list(prices.keys())}")
-        else:
-            logger.warning("Crypto snapshot empty; nothing saved")
-    except Exception:
-        logger.exception("Failed to persist crypto snapshots")
 
 
 async def settings_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, query=None):
@@ -2636,7 +2574,10 @@ async def set_threshold_value(update: Update, context: ContextTypes.DEFAULT_TYPE
     """Handle the message input for the threshold value"""
     user = update.effective_user
     try:
-        value = int(update.message.text.replace(",", ""))
+        value = parse_whole_amount(update.message.text)
+        if value <= 0:
+            await update.message.reply_text(msg.ERROR_POSITIVE_NUMBER, reply_markup=kb_back(NAV_THRESHOLDS))
+            return ASK_THRESHOLD_VALUE
         threshold_type = context.user_data.get('setting_threshold')
 
         if threshold_type == 'buy':
@@ -2888,12 +2829,14 @@ async def portfolio_entry(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if user_has_portfolio(user.id):
             return await portfolio_show(update, context, query)
         await delete_message_safe(query.message)
+        _clear_portfolio_setup_data(context)
         return await _portfolio_send_step(context, query.message.chat_id, user.id, 0)
 
     user = update.effective_user
     add_or_update_user(user.id, user.username, user.first_name)
     if user_has_portfolio(user.id):
         return await portfolio_show(update, context)
+    _clear_portfolio_setup_data(context)
     return await _portfolio_send_step(context, update.message.chat_id, user.id, 0)
 
 
@@ -2941,6 +2884,22 @@ async def _portfolio_finish_setup(context, chat_id, user_id):
         tala_price, usd_toman, crypto_prices, metals, _ = await asyncio.to_thread(fetch_portfolio_market_prices)
     except Exception:
         await context.bot.send_message(chat_id, msg.ERROR_FETCH, reply_markup=kb_back(back_target))
+        _clear_portfolio_setup_data(context)
+        return ConversationHandler.END
+
+    unpriced = unpriced_assets(
+        {
+            step['portfolio_key']: context.user_data.get(step['data_key'], 0)
+            for step in PORTFOLIO_SETUP_STEPS
+        },
+        crypto_prices,
+        metals,
+    )
+    if unpriced:
+        await context.bot.send_message(
+            chat_id, msg.portfolio_prices_unavailable(unpriced), reply_markup=kb_back(back_target)
+        )
+        _clear_portfolio_setup_data(context)
         return ConversationHandler.END
 
     save_user_portfolio(
@@ -3110,6 +3069,7 @@ async def send_portfolio_daily_report(context: ContextTypes.DEFAULT_TYPE):
                 usd_toman=usd_toman,
                 silver_price=silver_price,
                 copper_price_kg=copper_price_kg,
+                unpriced=values['unpriced'],
             )
             try:
                 await context.bot.send_message(chat_id=user_id, text=report, parse_mode="Markdown")
@@ -3126,7 +3086,6 @@ async def send_portfolio_daily_report(context: ContextTypes.DEFAULT_TYPE):
 # ================= CALC CONVERSATION =================
 async def calc_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
-    context.user_data['waiting_for_calc'] = True
     await update.message.reply_text(msg.CALC_PROMPT, parse_mode="Markdown", reply_markup=kb_back(NAV_MAIN))
     await audit_log(context, user.id, user.username, "/calc", "Started calc conversation")
     return ASK_AMOUNT
@@ -3134,23 +3093,30 @@ async def calc_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def calc_amount(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     try:
-        amount_toman = int(update.message.text.replace(",", ""))
+        amount_toman = parse_whole_amount(update.message.text)
         if amount_toman <= 0:
             await update.message.reply_text(msg.ERROR_POSITIVE_NUMBER, reply_markup=kb_back(NAV_MAIN))
-            return
+            return ASK_AMOUNT
 
-        calc_time_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        calc_time_str = datetime.now(TEHRAN_TZ).strftime("%Y-%m-%d %H:%M:%S")
 
         try:
             metals, stale = await asyncio.to_thread(fetch_metals_for_display)
+            # The same gold price /gold shows, when it is available.
+            gold_price = metals.gold_per_gram
+            try:
+                gold_price, _, _, gold_stale = await asyncio.to_thread(fetch_current_prices)
+                stale = stale or gold_stale
+            except Exception:
+                logger.warning("Calc: using the metals channel's gold price", exc_info=True)
             stale_note = msg.STALE_DATA_NOTE if stale else ""
-            gold_grams = amount_toman / metals.gold_per_gram
+            gold_grams = amount_toman / gold_price
             silver_grams = amount_toman / metals.silver_per_gram
             copper_kg = amount_toman / metals.copper_per_kg
             response = msg.calc_result_multi(
                 calc_time_str,
                 amount_toman,
-                metals.gold_per_gram,
+                gold_price,
                 gold_grams,
                 metals.silver_per_gram,
                 silver_grams,
@@ -3160,21 +3126,14 @@ async def calc_amount(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
         except Exception:
             logger.warning("Calc: metals fetch failed, falling back to gold-only.")
-            try:
-                current_price_per_gram, _ = await asyncio.to_thread(fetch_and_parse_gold)
-            except Exception:
-                conn = db_connect()
-                c = conn.cursor()
-                c.execute('SELECT tala_price FROM price_history ORDER BY timestamp DESC LIMIT 1')
-                result = c.fetchone()
-                conn.close()
-                if result:
-                    current_price_per_gram = result[0]
-                else:
-                    raise RuntimeError("هیچ داده‌ای برای محاسبه موجود نیست.")
+            current_price_per_gram, _, _, stale = await asyncio.to_thread(fetch_current_prices)
             grams = amount_toman / current_price_per_gram
             response = msg.calc_result(
-                calc_time_str, amount_toman, current_price_per_gram, grams
+                calc_time_str,
+                amount_toman,
+                current_price_per_gram,
+                grams,
+                stale_note=msg.STALE_DATA_NOTE if stale else "",
             )
 
         await update.message.reply_text(response, parse_mode="Markdown", reply_markup=kb_back(NAV_MAIN))
@@ -3194,9 +3153,12 @@ async def calc_amount(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     except ValueError:
         await update.message.reply_text(msg.ERROR_INVALID_NUMBER, reply_markup=kb_back(NAV_MAIN))
+        return ASK_AMOUNT
     except Exception:
         logger.exception("Calc failed")
         await update.message.reply_text(msg.ERROR_FETCH, reply_markup=kb_back(NAV_MAIN))
+        context.user_data.pop('waiting_for_calc', None)
+    return ConversationHandler.END
 
 async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handle regular text messages - check if waiting for calc input or threshold value, otherwise log as unhandled text"""
@@ -3336,6 +3298,27 @@ async def admin_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, query=N
     except Exception as e:
         logger.error(f"Failed to log admin_menu for user {user.id}: {e}")
 
+def crypto_health_line(prices: dict) -> str:
+    """✅ only when every symbol has a Toman price."""
+    parts = []
+    complete = True
+    for symbol in STAGE1_SYMBOLS:
+        toman = (prices.get(symbol) or {}).get("toman")
+        if toman:
+            parts.append(f"{symbol}: {int(toman):,}")
+        else:
+            complete = False
+            parts.append(f"{symbol}: missing")
+    return f"{'✅' if complete else '⚠️'} ارز دیجیتال: " + ", ".join(parts)
+
+
+def freshness_problem_lines(problems: dict) -> list[str]:
+    return [
+        f"{source}: {'هرگز ذخیره نشده' if age is None else f'{age} ساعت پیش'}"
+        for source, age in problems.items()
+    ]
+
+
 async def admin_health_check(update: Update, context: ContextTypes.DEFAULT_TYPE, query=None):
     """Admin health check command"""
     if query:
@@ -3360,29 +3343,25 @@ async def admin_health_check(update: Update, context: ContextTypes.DEFAULT_TYPE,
         health_status.append(f"❌ دیتابیس: خطا - {e}")
 
     try:
-        tala, ounce, usd_toman = await asyncio.to_thread(fetch_live_gold_usd)
-        health_status.append(f"✅ جذب داده: موفق (USD: {usd_toman:.0f}, Gold: {tala}, Ounce: {ounce})")
+        tala, ounce = await asyncio.to_thread(fetch_and_parse_gold)
+        usd_toman, usd_stale = await asyncio.to_thread(fetch_usd_with_freshness)
+        if usd_stale:
+            health_status.append(
+                f"⚠️ جذب داده: دلار زنده دریافت نشد، از دیتابیس (USD: {usd_toman:.0f}, Gold: {tala}, Ounce: {ounce})"
+            )
+        else:
+            health_status.append(f"✅ جذب داده: موفق (USD: {usd_toman:.0f}, Gold: {tala}, Ounce: {ounce})")
     except Exception as e:
         health_status.append(f"❌ جذب داده: خطا - {e}")
 
     try:
-        usd_for_crypto = None
-        try:
-            usd_for_crypto = await asyncio.to_thread(fetch_and_parse_usd)
-        except Exception:
-            usd_for_crypto = None
-        crypto_prices = await asyncio.to_thread(fetch_crypto_prices, usd_for_crypto)
-        crypto_parts = []
-        for symbol in STAGE1_SYMBOLS:
-            if symbol in crypto_prices:
-                p = crypto_prices[symbol]
-                toman = p.get("toman")
-                crypto_parts.append(f"{symbol}: {int(toman):,}" if toman else f"{symbol}: OK")
-            else:
-                crypto_parts.append(f"{symbol}: missing")
-        health_status.append("✅ ارز دیجیتال: " + ", ".join(crypto_parts))
+        crypto_prices = await asyncio.to_thread(fetch_crypto_prices, last_plausible_usd_from_db())
+        health_status.append(crypto_health_line(crypto_prices))
     except Exception as e:
         health_status.append(f"❌ ارز دیجیتال: خطا - {e}")
+
+    for problem in freshness_problem_lines(data_freshness_problems(STAGE1_SYMBOLS)):
+        health_status.append(f"⚠️ داده قدیمی: {problem}")
 
     try:
         if models_ready():
@@ -3440,7 +3419,7 @@ async def test_audit(update: Update, context: ContextTypes.DEFAULT_TYPE):
     test_msg = (
         "🧪 **تست ارسال لاگ**\n"
         f"👤 ادمین: {user.username} ({user.id})\n"
-        f"⏰ زمان: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
+        f"⏰ زمان: {datetime.now(TEHRAN_TZ).strftime('%Y-%m-%d %H:%M:%S')}\n"
         "این یک پیام تست است."
     )
     try:
@@ -3574,17 +3553,15 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
             await query.edit_message_text(msg.ADMIN_ML_TRAINING, reply_markup=admin_ml_keyboard())
             try:
                 # Run in thread so event loop stays responsive for long fits
-                metrics = await asyncio.to_thread(
-                    lambda: train_and_save(
-                        db_path="gold_bot.db",
-                        models_dir="models",
-                        triggered_by=f"admin:{user.id}",
-                    )
-                )
+                metrics = await asyncio.to_thread(train_and_save, triggered_by=f"admin:{user.id}")
                 text = msg.ADMIN_ML_TRAIN_DONE + "\n\n" + msg.model_metrics_message(
                     {k: v for k, v in metrics.items() if k != "_meta"}
                 )
                 await query.edit_message_text(text, parse_mode="Markdown", reply_markup=admin_ml_keyboard())
+            except TrainingBusyError:
+                await query.edit_message_text(
+                    msg.ADMIN_ML_TRAIN_BUSY, parse_mode="Markdown", reply_markup=admin_ml_keyboard()
+                )
             except Exception:
                 logger.exception("Admin retrain failed")
                 await query.edit_message_text(
@@ -3610,7 +3587,6 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
     elif query.data == "admin_stats":
         user_count = get_user_count()
         recent_users = get_recent_users(7)
-        active_users = get_active_users(7)
         conn = db_connect()
         c = conn.cursor()
         c.execute('SELECT COUNT(*) FROM users WHERE notifications = 1')
@@ -3624,7 +3600,6 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
             "📊 **آمار کلی ربات**\n"
             f"👥 کل کاربران: {user_count}\n"
             f"🆕 کاربران جدید (7 روز): {recent_users}\n"
-            f"✅ کاربران فعال: {active_users}\n"
             f"🔔 اعلان فعال: {notif_count}\n"
             f"📈 رکوردهای قیمت: {history_count}\n"
             f"💾 حجم دیتابیس: {db_size:.2f} MB"
@@ -3773,7 +3748,7 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
             return
         await query.answer("در حال بررسی…")
         await query.edit_message_text("⏳ در حال اسکن `price_history`…", parse_mode="Markdown")
-        outliers = await asyncio.to_thread(detect_price_outliers, "gold_bot.db")
+        outliers = await asyncio.to_thread(detect_price_outliers)
         context.user_data["price_outlier_ids"] = [o.row_id for o in outliers]
         summary = format_outlier_summary(outliers)
         if outliers:
@@ -3798,7 +3773,7 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
         if not ids:
             await query.answer("ابتدا «یافتن قیمت‌های پرت» را بزنید.", show_alert=True)
             return
-        deleted = await asyncio.to_thread(delete_price_outliers, "gold_bot.db", ids)
+        deleted = await asyncio.to_thread(delete_price_outliers, None, ids)
         context.user_data.pop("price_outlier_ids", None)
         await query.edit_message_text(
             f"✅ **{deleted}** ردیف پرت حذف شد.\n"
@@ -3826,7 +3801,7 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
         conn.close()
 
         db_size_escaped = escape_for_markdown_v2(f"{db_size:.2f}")
-        db_path_escaped = escape_for_markdown_v2("gold_bot.db")
+        db_path_escaped = escape_for_markdown_v2(resolve_db_path())
         user_count_escaped = escape_for_markdown_v2(str(user_count))
         price_count_escaped = escape_for_markdown_v2(str(price_count))
 
@@ -3855,7 +3830,7 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
         csv_data = export_users_to_csv()
         from io import BytesIO
         file = BytesIO(csv_data.encode('utf-8'))
-        file.name = f"users_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
+        file.name = f"users_{datetime.now(TEHRAN_TZ).strftime('%Y%m%d_%H%M%S')}.csv"
         await context.bot.send_document(
             chat_id=query.message.chat_id,
             document=file,
@@ -3869,7 +3844,7 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
         csv_data = export_price_history_to_csv(days)
         from io import BytesIO
         file = BytesIO(csv_data.encode('utf-8'))
-        file.name = f"prices_{days}d_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
+        file.name = f"prices_{days}d_{datetime.now(TEHRAN_TZ).strftime('%Y%m%d_%H%M%S')}.csv"
         await context.bot.send_document(
             chat_id=query.message.chat_id,
             document=file,
@@ -3883,7 +3858,7 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
         csv_data = export_crypto_price_history_to_csv(days)
         from io import BytesIO
         file = BytesIO(csv_data.encode('utf-8'))
-        file.name = f"crypto_{days}d_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
+        file.name = f"crypto_{days}d_{datetime.now(TEHRAN_TZ).strftime('%Y%m%d_%H%M%S')}.csv"
         await context.bot.send_document(
             chat_id=query.message.chat_id,
             document=file,
@@ -3975,11 +3950,6 @@ async def admin_broadcast_send(update: Update, context: ContextTypes.DEFAULT_TYP
         "Broadcast sent",
         f"Message: {message[:200]}... Success: {success}, Failed: {failed}",
     )
-    return ConversationHandler.END
-
-
-async def admin_broadcast_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("❌ ارسال همگانی لغو شد.")
     return ConversationHandler.END
 
 
@@ -4080,19 +4050,33 @@ async def deliver_startup_changelog_prompt(context: ContextTypes.DEFAULT_TYPE):
 async def startup_train_background(application):
     try:
         logger.info("Startup: running train_and_save…")
-        metrics = await asyncio.to_thread(
-            lambda: train_and_save(
-                db_path="gold_bot.db",
-                models_dir="models",
-                triggered_by="bot_startup",
-            )
-        )
+        metrics = await asyncio.to_thread(train_and_save, triggered_by="bot_startup")
         logger.info(
             "Startup training done: %s",
             {k: v for k, v in (metrics or {}).items() if k != "_meta"},
         )
+    except TrainingBusyError:
+        logger.info("Startup training skipped: another run is in progress")
     except Exception:
         logger.exception("Startup training failed")
+
+
+async def scheduled_train_job(context: ContextTypes.DEFAULT_TYPE):
+    try:
+        await asyncio.to_thread(train_and_save, triggered_by="scheduled")
+        logger.info("Scheduled training finished")
+    except TrainingBusyError:
+        logger.info("Scheduled training skipped: another run is in progress")
+    except Exception:
+        logger.exception("Scheduled training failed")
+
+
+async def database_backup_job(context: ContextTypes.DEFAULT_TYPE):
+    try:
+        target = await asyncio.to_thread(backup_database)
+        logger.info("Database backup written: %s", target)
+    except Exception:
+        logger.exception("Database backup failed")
 
 
 async def on_startup_train_and_changelog(application):
@@ -4119,7 +4103,10 @@ async def on_startup_train_and_changelog(application):
 
         await deliver_startup_changelog_prompt(SimpleNamespace(application=application))
 
-    asyncio.create_task(startup_train_background(application))
+    # Held so the task cannot be garbage-collected while it runs.
+    application.bot_data["startup_train_task"] = asyncio.create_task(
+        startup_train_background(application)
+    )
 
 
 async def handle_changelog_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -4239,9 +4226,11 @@ def _parse_alert_ts(value):
     if not value:
         return None
     try:
-        return datetime.fromisoformat(value)
+        parsed = datetime.fromisoformat(value)
     except ValueError:
         return None
+    # Rows from before alerts used UTC hold naive server-local times; astimezone reads them so.
+    return parsed.astimezone(timezone.utc)
 
 
 def _format_alert_ts(value):
@@ -4311,13 +4300,19 @@ def save_user_alert_state(
         conn.close()
 
 
-async def _send_user_alert(context, user_id, text, label):
+async def _send_user_alert(context, user_id, text, label) -> bool:
+    """False when the alert should be tried again on the next monitor run."""
     try:
         await context.bot.send_message(chat_id=user_id, text=text, parse_mode="Markdown")
         logger.info("%s alert sent to user %s", label, user_id)
         await asyncio.sleep(0.05)
+        return True
+    except telegram.error.Forbidden as exc:
+        logger.info("Alert not delivered, user %s blocked the bot: %s", user_id, exc)
+        return True
     except Exception as exc:
         logger.warning("Alert send failed for user %s: %s", user_id, exc)
+        return False
 
 
 async def monitor_prices(context: ContextTypes.DEFAULT_TYPE):
@@ -4345,11 +4340,11 @@ async def monitor_prices(context: ContextTypes.DEFAULT_TYPE):
         all_users = get_all_users_with_notifications()
         goal_map = get_users_goal_map()
         prediction = None
-        if models_ready():
+        if ML_ALERTS_ENABLED and models_ready():
             prediction = predict_future(live_tala=tala, live_usd=usd_toman, live_ounce=ounce)
 
-        now = datetime.now()
-        analysis_time_str = now.strftime("%Y-%m-%d %H:%M:%S")
+        now = datetime.now(timezone.utc)
+        analysis_time_str = datetime.now(TEHRAN_TZ).strftime("%Y-%m-%d %H:%M:%S")
         fair = fair_gold_price(usd_toman, ounce)
         var = tala - fair
 
@@ -4380,7 +4375,7 @@ async def monitor_prices(context: ContextTypes.DEFAULT_TYPE):
             send_market, next_market, next_kind, next_sent_at = market_transition(
                 prev_market, alertable, sent_kind, sent_at, now, ALERT_COOLDOWN
             )
-            thr = sig_move_thresh if sig_move_thresh is not None else 700_000
+            thr = sig_move_thresh if sig_move_thresh is not None else DEFAULT_SIGNIFICANT_MOVE_THRESHOLD
             side = (
                 significant_side(var, thr)
                 if flags & NOTIF_SIGNIFICANT_MOVE
@@ -4396,29 +4391,32 @@ async def monitor_prices(context: ContextTypes.DEFAULT_TYPE):
                 "HOLD": msg.verdict_alert_wait(),
             }[status if status in ("BUY", "SELL", "HOLD") else "HOLD"]
 
+            market_delivered = True
             if send_market and alertable == "BUY":
-                await _send_user_alert(
+                market_delivered = await _send_user_alert(
                     context,
                     user_id,
                     msg.alert_buy(analysis_time_str, verdict, int(var), tala, int(fair)),
                     "BUY",
                 )
             elif send_market and alertable == "SELL":
-                await _send_user_alert(
+                market_delivered = await _send_user_alert(
                     context,
                     user_id,
                     msg.alert_sell(analysis_time_str, verdict, int(var), tala, int(fair)),
                     "SELL",
                 )
-            if send_sig:
-                await _send_user_alert(
-                    context,
-                    user_id,
-                    msg.alert_significant_move(
-                        analysis_time_str, int(var), tala, int(fair), side=next_sig
-                    ),
-                    "SIGNIFICANT",
-                )
+            if not market_delivered:
+                next_market, next_kind, next_sent_at = prev_market, sent_kind, sent_at
+            if send_sig and not await _send_user_alert(
+                context,
+                user_id,
+                msg.alert_significant_move(
+                    analysis_time_str, int(var), tala, int(fair), side=next_sig
+                ),
+                "SIGNIFICANT",
+            ):
+                next_sig, next_sig_side, next_sig_at = prev_sig, sig_sent, sig_at
 
             if (
                 next_market,
@@ -4443,10 +4441,77 @@ async def monitor_prices(context: ContextTypes.DEFAULT_TYPE):
     except Exception:
         logger.exception("Price monitoring failed")
 
-    await asyncio.to_thread(persist_crypto_snapshots)
+async def check_data_freshness(context: ContextTypes.DEFAULT_TYPE):
+    """Tell admins once when a source stops updating, and once when it recovers."""
+    problems = await asyncio.to_thread(data_freshness_problems, STAGE1_SYMBOLS)
+    known = context.bot_data.setdefault("stale_sources", set())
+    new = {source: age for source, age in problems.items() if source not in known}
+    recovered = sorted(known - problems.keys())
+    known.clear()
+    known.update(problems)
+    if new:
+        logger.warning("Stale data sources: %s", new)
+        await _notify_admins(context, msg.data_freshness_alert(freshness_problem_lines(new)))
+    if recovered:
+        logger.info("Data sources recovered: %s", recovered)
+        await _notify_admins(context, msg.data_freshness_recovered(recovered))
+
+
+async def _notify_admins(context, text: str):
+    for admin_id in ADMIN_IDS:
+        try:
+            await context.bot.send_message(chat_id=admin_id, text=text)
+        except Exception as exc:
+            logger.warning("Admin notification failed for %s: %s", admin_id, exc)
+
+
+# ================= ERRORS & CONVERSATIONS =================
+async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE):
+    error = context.error
+    if isinstance(error, telegram.error.Conflict):
+        logger.warning("Another client is polling with this bot token: %s", error)
+        return
+    if isinstance(error, telegram.error.NetworkError):
+        logger.warning("Telegram network error: %s", error)
+        return
+    logger.error("Unhandled error for update %s", update, exc_info=error)
+    if isinstance(update, Update) and update.effective_chat:
+        try:
+            await context.bot.send_message(update.effective_chat.id, msg.ERROR_GENERIC)
+        except Exception as exc:
+            logger.warning("Could not report the error to the user: %s", exc)
+
+
+async def cancel_conversation(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    clear_nav_state(context)
+    context.user_data.pop("broadcast_draft", None)
+    context.user_data.pop("setgoal_goal", None)
+    await update.message.reply_text(msg.CONVERSATION_CANCELLED, reply_markup=kb_back(NAV_MAIN))
+    return ConversationHandler.END
+
+
+async def on_conversation_timeout(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    clear_nav_state(context)
+    context.user_data.pop("broadcast_draft", None)
+    context.user_data.pop("setgoal_goal", None)
+
+
+def conversation(entry_points, states, fallbacks=()):
+    """A conversation that /cancel or fifteen idle minutes always ends."""
+    return ConversationHandler(
+        entry_points=entry_points,
+        states={
+            **states,
+            ConversationHandler.TIMEOUT: [TypeHandler(Update, on_conversation_timeout)],
+        },
+        fallbacks=[*fallbacks, CommandHandler("cancel", cancel_conversation)],
+        conversation_timeout=CONVERSATION_TIMEOUT_SEC,
+    )
+
 
 # ================= MAIN =================
 def main():
+    init_schema()
     # Longer timeouts for Telegram API when using proxychains / slow networks
     tg_request = HTTPXRequest(
         connect_timeout=20.0,
@@ -4474,7 +4539,7 @@ def main():
     app.add_handler(CommandHandler("about", lambda u, c: about_us(u, c)))
     app.add_handler(CommandHandler("crypto", lambda u, c: crypto_menu(u, c)))
 
-    setgoal_conv_handler = ConversationHandler(
+    setgoal_conv_handler = conversation(
         entry_points=[
             CommandHandler("setgoal", setgoal_start),
             CallbackQueryHandler(setgoal_start, pattern="^setgoal$"),
@@ -4493,7 +4558,7 @@ def main():
     )
     app.add_handler(setgoal_conv_handler)
 
-    portfolio_conv_handler = ConversationHandler(
+    portfolio_conv_handler = conversation(
         entry_points=[
             CommandHandler("portfolio", portfolio_entry),
             CallbackQueryHandler(portfolio_entry, pattern='^portfolio$'),
@@ -4558,21 +4623,22 @@ def main():
     app.add_handler(CommandHandler("test_audit", test_audit))
     app.add_handler(CommandHandler("health", admin_health_check))
 
-    broadcast_conv_handler = ConversationHandler(
+    broadcast_conv_handler = conversation(
         entry_points=[CommandHandler("broadcast", admin_broadcast_start)],
         states={
             ASK_BROADCAST: [
                 MessageHandler(filters.TEXT & ~filters.COMMAND, admin_broadcast_preview),
+                CallbackQueryHandler(handle_nav_back, pattern='^nav_back:'),
             ],
             ASK_BROADCAST_CONFIRM: [
                 CallbackQueryHandler(admin_broadcast_send, pattern=r"^broadcast_(confirm|cancel)$"),
             ],
         },
-        fallbacks=[CommandHandler("cancel", admin_broadcast_cancel)],
+        fallbacks=[CallbackQueryHandler(handle_nav_back, pattern='^nav_back:')],
     )
     app.add_handler(broadcast_conv_handler)
 
-    threshold_conv_handler = ConversationHandler(
+    threshold_conv_handler = conversation(
     entry_points=[CallbackQueryHandler(set_threshold_type, pattern='^set_(buy|wait|significant_move)_threshold$')], # Update pattern
     states={
         ASK_THRESHOLD_VALUE: [
@@ -4589,7 +4655,7 @@ def main():
     app.add_handler(threshold_conv_handler)
 
     # Calc conversation
-    app.add_handler(ConversationHandler(
+    app.add_handler(conversation(
         entry_points=[CommandHandler("calc", calc_start)],
         states={
             ASK_AMOUNT: [
@@ -4600,7 +4666,7 @@ def main():
         fallbacks=[CallbackQueryHandler(handle_nav_back, pattern='^nav_back:')],
     ))
 
-    chart_conv_handler = ConversationHandler(
+    chart_conv_handler = conversation(
         entry_points=[
             CallbackQueryHandler(show_chart, pattern='^chart$'),
             CallbackQueryHandler(show_usd_chart, pattern='^usd_chart$'),
@@ -4624,11 +4690,18 @@ def main():
 
 
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text_message))
+    app.add_handler(CommandHandler("cancel", cancel_conversation))
+    app.add_error_handler(on_error)
 
     try:
         job_queue = app.job_queue
         if job_queue:
-            job_queue.run_repeating(monitor_prices, interval=1800, first=10)
+            job_queue.run_repeating(monitor_prices, interval=MONITOR_INTERVAL_SEC, first=10)
+            # The first check waits for a crawler cycle, so a restart does not look like an outage.
+            job_queue.run_repeating(check_data_freshness, interval=FRESHNESS_CHECK_INTERVAL_SEC, first=300)
+            train_interval_sec = config.train_interval_hours() * 3600
+            job_queue.run_repeating(scheduled_train_job, interval=train_interval_sec, first=train_interval_sec)
+            job_queue.run_daily(database_backup_job, time=time(hour=4, minute=0, tzinfo=TEHRAN_TZ))
             daily_time = time(hour=9, minute=0, tzinfo=TEHRAN_TZ)
             portfolio_time = time(hour=9, minute=5, tzinfo=TEHRAN_TZ)
             job_queue.run_daily(send_daily_summary, time=daily_time)

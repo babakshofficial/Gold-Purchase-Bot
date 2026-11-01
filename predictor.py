@@ -2,22 +2,27 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import logging
+import os
 import pickle
+import shutil
+import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 import joblib
 import numpy as np
 
+import config
 from db import connect
 from pricing import fair_gold_price
 
 logger = logging.getLogger("gold_bot")
 
-DEFAULT_DB = "gold_bot.db"
-DEFAULT_MODELS_DIR = Path("models")
+DEFAULT_MODELS_DIR = config.models_dir()
 HORIZONS = (1, 7, 30)
 FEATURE_FILE = "feature_columns.json"
 METRICS_FILE = "metrics.json"
@@ -25,6 +30,11 @@ BACKEND_FILE = "backend.json"
 STATUS_FILE = "training_status.json"
 HISTORY_FILE = "training_history.jsonl"
 LAST_PREDICT_FILE = "last_prediction.json"
+LOCK_FILE = ".training.lock"
+
+
+class TrainingBusyError(RuntimeError):
+    """Another thread or process is already training."""
 
 try:
     from xgboost import XGBRegressor  # type: ignore
@@ -406,6 +416,34 @@ def _sanitize_return(pred_ret: float, horizon: int, recent_rets: np.ndarray) -> 
     return float(np.clip(pred_ret, -cap, cap))
 
 
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Readers see the old file or the new one, never part of one."""
+    temp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    temp.write_text(text, encoding="utf-8")
+    os.replace(temp, path)
+
+
+@contextmanager
+def _training_lock(models_dir: Path):
+    """Held for a whole training run; the OS releases it if the process dies."""
+    with open(models_dir / LOCK_FILE, "w") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise TrainingBusyError("Training is already running") from exc
+        yield
+
+
+def _training_is_running(models_dir: Path) -> bool:
+    try:
+        with _training_lock(models_dir):
+            return False
+    except TrainingBusyError:
+        return True
+    except OSError:
+        return False
+
+
 def _write_status(models_dir: Path, **fields):
     from datetime import datetime, timezone
 
@@ -413,17 +451,21 @@ def _write_status(models_dir: Path, **fields):
         "updated_at": datetime.now(timezone.utc).isoformat(),
         **fields,
     }
-    (models_dir / STATUS_FILE).write_text(json.dumps(payload, ensure_ascii=False, indent=2))
+    _atomic_write_text(models_dir / STATUS_FILE, json.dumps(payload, ensure_ascii=False, indent=2))
 
 
 def get_training_status(models_dir: Path | str = DEFAULT_MODELS_DIR) -> dict:
-    path = Path(models_dir) / STATUS_FILE
+    models_dir = Path(models_dir)
+    path = models_dir / STATUS_FILE
     if not path.exists():
         return {"state": "unknown"}
     try:
-        return json.loads(path.read_text())
+        status = json.loads(path.read_text())
     except Exception:
         return {"state": "unknown"}
+    if status.get("state") == "running" and not _training_is_running(models_dir):
+        return {**status, "state": "error", "message": "Last training stopped before finishing"}
+    return status
 
 
 def append_training_history(entry: dict, models_dir: Path | str = DEFAULT_MODELS_DIR):
@@ -449,7 +491,7 @@ def get_training_history(limit: int = 10, models_dir: Path | str = DEFAULT_MODEL
 
 def model_artifact_info(models_dir: Path | str = DEFAULT_MODELS_DIR) -> dict:
     """Filesystem + metrics snapshot for admin monitoring."""
-    from datetime import datetime
+    from datetime import datetime, timezone
 
     models_dir = Path(models_dir)
     info = {
@@ -479,14 +521,14 @@ def model_artifact_info(models_dir: Path | str = DEFAULT_MODELS_DIR) -> dict:
 
     metrics_path = models_dir / METRICS_FILE
     if metrics_path.exists():
-        info["trained_at"] = datetime.fromtimestamp(metrics_path.stat().st_mtime).isoformat(timespec="seconds")
+        info["trained_at"] = datetime.fromtimestamp(metrics_path.stat().st_mtime, timezone.utc).isoformat(timespec="seconds")
 
     for h in HORIZONS:
         p = models_dir / f"model_{h}d.pkl"
         info["horizons"][f"{h}d"] = {
             "exists": p.exists(),
             "size_kb": round(p.stat().st_size / 1024, 1) if p.exists() else 0,
-            "mtime": datetime.fromtimestamp(p.stat().st_mtime).isoformat(timespec="seconds") if p.exists() else None,
+            "mtime": datetime.fromtimestamp(p.stat().st_mtime, timezone.utc).isoformat(timespec="seconds") if p.exists() else None,
         }
 
     try:
@@ -522,7 +564,7 @@ def save_last_prediction(prediction: dict, models_dir: Path | str = DEFAULT_MODE
             "expected_return_1d", "expected_return_7d", "expected_return_30d", "error",
         )},
     }
-    (models_dir / LAST_PREDICT_FILE).write_text(json.dumps(payload, ensure_ascii=False, indent=2))
+    _atomic_write_text(models_dir / LAST_PREDICT_FILE, json.dumps(payload, ensure_ascii=False, indent=2))
 
 
 def train_and_save(
@@ -530,10 +572,21 @@ def train_and_save(
     models_dir: Path | str = DEFAULT_MODELS_DIR,
     triggered_by: str = "cli",
 ) -> dict:
-    from datetime import datetime, timezone
-
+    """Train all horizons. Raises TrainingBusyError if a run is already in progress."""
     models_dir = Path(models_dir)
     models_dir.mkdir(parents=True, exist_ok=True)
+    with _training_lock(models_dir):
+        return _train_and_save_locked(db_path, models_dir, triggered_by)
+
+
+def _install_artifacts(staging: Path, models_dir: Path) -> None:
+    for artifact in staging.iterdir():
+        os.replace(artifact, models_dir / artifact.name)
+
+
+def _train_and_save_locked(db_path: str | None, models_dir: Path, triggered_by: str) -> dict:
+    from datetime import datetime, timezone
+
     started = datetime.now(timezone.utc)
     _write_status(
         models_dir,
@@ -543,6 +596,8 @@ def train_and_save(
         message="Training in progress",
     )
 
+    # A failed run leaves the current models in place: nothing replaces them until all are ready.
+    staging = Path(tempfile.mkdtemp(prefix=".train-", dir=models_dir))
     try:
         data = load_daily_bars(db_path)
         if not data:
@@ -555,7 +610,7 @@ def train_and_save(
         all_metrics: dict[str, Any] = {}
         for h in HORIZONS:
             model, metrics = _train_one(X, targets[h])
-            joblib.dump(model, models_dir / f"model_{h}d.pkl")
+            joblib.dump(model, staging / f"model_{h}d.pkl")
             all_metrics[f"{h}d"] = metrics
             logger.info("Trained model_%sd: %s", h, metrics)
 
@@ -572,9 +627,9 @@ def train_and_save(
             "target": TARGET_MODE,
         }
 
-        (models_dir / FEATURE_FILE).write_text(json.dumps(names, ensure_ascii=False, indent=2))
-        (models_dir / METRICS_FILE).write_text(json.dumps(all_metrics, ensure_ascii=False, indent=2))
-        (models_dir / BACKEND_FILE).write_text(
+        (staging / FEATURE_FILE).write_text(json.dumps(names, ensure_ascii=False, indent=2))
+        (staging / METRICS_FILE).write_text(json.dumps(all_metrics, ensure_ascii=False, indent=2))
+        (staging / BACKEND_FILE).write_text(
             json.dumps(
                 {
                     "backend": "xgboost" if HAS_XGBOOST else "ridge",
@@ -583,6 +638,8 @@ def train_and_save(
                 indent=2,
             )
         )
+
+        _install_artifacts(staging, models_dir)
 
         history_entry = {
             "trained_at": finished.isoformat(),
@@ -622,6 +679,8 @@ def train_and_save(
             message=str(e),
         )
         raise
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
 
 
 def backtest_summary(models_dir: Path | str = DEFAULT_MODELS_DIR) -> dict:
