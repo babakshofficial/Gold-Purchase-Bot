@@ -2,11 +2,28 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime, timezone
+from datetime import date, datetime, time, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
 TEHRAN_TZ = ZoneInfo("Asia/Tehran")
+
+
+def to_db_timestamp(value: datetime | str) -> str:
+    """UTC text in the format SQLite's CURRENT_TIMESTAMP stores. Naive values are UTC."""
+    parsed = parse_datetime(value)
+    if parsed is None:
+        raise ValueError(f"Unusable timestamp: {value!r}")
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def tehran_day_window(day: date) -> tuple[str, str]:
+    """First and last second of a Tehran calendar day as DB timestamps."""
+    start = datetime.combine(day, time.min, tzinfo=TEHRAN_TZ)
+    end = datetime.combine(day, time.max, tzinfo=TEHRAN_TZ)
+    return to_db_timestamp(start), to_db_timestamp(end)
 
 
 def _gregorian_to_jalali(gy: int, gm: int, gd: int) -> tuple[int, int, int]:

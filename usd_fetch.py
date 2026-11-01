@@ -2,12 +2,11 @@
 
 import logging
 import re
-import time
 from typing import Callable
 
 import requests
-from bs4 import BeautifulSoup
 
+from channel_fetch import FETCH_BUDGET_SEC, MAX_POST_AGE_SEC, FetchBudget, post_texts_from_html
 from pricing import fair_gold_price, normalize
 
 logger = logging.getLogger("gold_bot")
@@ -28,6 +27,8 @@ USD_TOMAN_MIN = 50_000
 USD_TOMAN_MAX = 900_000
 OUNCE_USD_MIN = 1_500
 OUNCE_USD_MAX = 8_000
+# A stored rate older than this is too far from a live gold price to compare with it.
+USD_DB_FALLBACK_MAX_AGE_HOURS = 6
 TALA_TOMAN_MIN = 4_000_000
 TALA_TOMAN_MAX = 50_000_000
 FAIR_TO_TALA_MIN_RATIO = 0.55
@@ -68,7 +69,11 @@ def is_plausible_market_prices(tala: float, usd_toman: float, ounce: float) -> b
     return FAIR_TO_TALA_MIN_RATIO <= ratio <= FAIR_TO_TALA_MAX_RATIO
 
 
-def last_plausible_usd_from_db(db_path: str | None = None) -> float | None:
+def last_plausible_usd_from_db(
+    db_path: str | None = None,
+    *,
+    max_age_hours: float = USD_DB_FALLBACK_MAX_AGE_HOURS,
+) -> float | None:
     from db import connect
 
     conn = connect(db_path)
@@ -77,7 +82,9 @@ def last_plausible_usd_from_db(db_path: str | None = None) -> float | None:
         c.execute(
             """SELECT usd_price FROM price_history
                WHERE usd_price IS NOT NULL
-               ORDER BY timestamp DESC LIMIT 40"""
+                 AND timestamp >= datetime('now', ?)
+               ORDER BY timestamp DESC LIMIT 40""",
+            (f"-{float(max_age_hours)} hours",),
         )
         for (usd,) in c.fetchall():
             if is_plausible_usd_toman(usd):
@@ -139,12 +146,6 @@ def parse_usd_post(text: str) -> float | None:
     return parse_nerkhedular_post(text) or parse_tgjucurrency_post(text)
 
 
-def _messages_from_channel_html(html: str) -> list[str]:
-    soup = BeautifulSoup(html, "html.parser")
-    msgs = soup.select("div.tgme_widget_message_text")
-    return [m.get_text("\n", strip=True) for m in msgs]
-
-
 def _scan_messages(
     messages: list[str],
     parser: Callable[[str], float | None],
@@ -184,11 +185,12 @@ def fetch_usd_from_channel(
     timeout: tuple[float, float] | float,
     *,
     messages_to_scan: int = DEFAULT_MESSAGES_TO_SCAN,
+    max_post_age_sec: float = MAX_POST_AGE_SEC,
 ) -> float | None:
     headers = {"User-Agent": "Mozilla/5.0"}
     r = session.get(url, headers=headers, timeout=timeout)
     r.raise_for_status()
-    messages = _messages_from_channel_html(r.text)
+    messages = post_texts_from_html(r.text, max_age_sec=max_post_age_sec)
     if not messages:
         return None
     return _scan_messages(messages, parser, messages_to_scan=messages_to_scan)
@@ -201,74 +203,59 @@ def fetch_usd_toman(
     timeout: tuple[float, float] | float = 30,
     backoff_factor: float = 2,
     messages_to_scan: int = DEFAULT_MESSAGES_TO_SCAN,
+    budget_sec: float = FETCH_BUDGET_SEC,
+    max_post_age_sec: float = MAX_POST_AGE_SEC,
 ) -> float:
-    """Fetch USD in Toman: @nerkhedular first, then @tgjucurrency."""
+    """Fetch USD in Toman: @nerkhedular first, then @tgjucurrency if it fails or has no post."""
     own_session = session is None
     if own_session:
         session = requests.Session()
 
+    budget = FetchBudget(budget_sec)
+    sources = (
+        # The primary may use half of what is left, so a hung page still leaves time for the fallback.
+        (USD_CHANNEL_PRIMARY, USD_CHANNEL_PRIMARY_URL, parse_nerkhedular_post, 0.5),
+        (USD_CHANNEL_FALLBACK, USD_CHANNEL_FALLBACK_URL, parse_tgjucurrency_post, 1.0),
+    )
     last_error: Exception | None = None
     for attempt in range(max_attempts):
-        try:
-            price = fetch_usd_from_channel(
-                USD_CHANNEL_PRIMARY_URL,
-                parse_nerkhedular_post,
-                session,
-                timeout,
-                messages_to_scan=messages_to_scan,
-            )
-            if price is not None:
-                logger.info(
-                    "USD from @%s: %s Toman (attempt %s)",
-                    USD_CHANNEL_PRIMARY,
-                    price,
+        for channel, url, parser, budget_share in sources:
+            if budget.exhausted:
+                break
+            try:
+                price = fetch_usd_from_channel(
+                    url,
+                    parser,
+                    session,
+                    budget.clip(timeout, share=budget_share),
+                    messages_to_scan=messages_to_scan,
+                    max_post_age_sec=max_post_age_sec,
+                )
+                if price is not None:
+                    logger.info("USD from @%s: %s Toman (attempt %s)", channel, price, attempt + 1)
+                    return price
+                logger.warning(
+                    "No @%s USD post in last %s messages (attempt %s)",
+                    channel,
+                    messages_to_scan,
                     attempt + 1,
                 )
-                return price
+            except requests.exceptions.Timeout as e:
+                last_error = e
+                logger.warning("USD fetch timeout from @%s attempt %s: %s", channel, attempt + 1, e)
+            except requests.exceptions.RequestException as e:
+                last_error = e
+                logger.warning("USD fetch request error from @%s attempt %s: %s", channel, attempt + 1, e)
+            except Exception as e:
+                last_error = e
+                logger.error("USD fetch unexpected error from @%s attempt %s: %s", channel, attempt + 1, e)
 
-            logger.warning(
-                "No @%s USD post in last %s messages, trying fallback (attempt %s)",
-                USD_CHANNEL_PRIMARY,
-                messages_to_scan,
-                attempt + 1,
-            )
-
-            price = fetch_usd_from_channel(
-                USD_CHANNEL_FALLBACK_URL,
-                parse_tgjucurrency_post,
-                session,
-                timeout,
-                messages_to_scan=messages_to_scan,
-            )
-            if price is not None:
-                logger.info(
-                    "USD from @%s (fallback): %s Toman (attempt %s)",
-                    USD_CHANNEL_FALLBACK,
-                    price,
-                    attempt + 1,
-                )
-                return price
-
-            logger.warning(
-                "USD not found on @%s or @%s (attempt %s)",
-                USD_CHANNEL_PRIMARY,
-                USD_CHANNEL_FALLBACK,
-                attempt + 1,
-            )
-        except requests.exceptions.Timeout as e:
-            last_error = e
-            logger.warning("USD fetch timeout attempt %s: %s", attempt + 1, e)
-        except requests.exceptions.RequestException as e:
-            last_error = e
-            logger.warning("USD fetch request error attempt %s: %s", attempt + 1, e)
-        except Exception as e:
-            last_error = e
-            logger.error("USD fetch unexpected error attempt %s: %s", attempt + 1, e)
-
+        if budget.exhausted:
+            break
         if attempt < max_attempts - 1:
             wait_time = backoff_factor ** attempt
             logger.info("Waiting %s seconds before next USD fetch attempt...", wait_time)
-            time.sleep(wait_time)
+            budget.sleep(wait_time)
 
     if isinstance(last_error, requests.exceptions.Timeout):
         raise requests.exceptions.ReadTimeout(

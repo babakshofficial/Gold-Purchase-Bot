@@ -11,6 +11,43 @@ logger = logging.getLogger("gold_bot")
 # Skip a second insert of the same prices inside this window.
 SNAPSHOT_DEDUPE_SEC = 300
 
+# Rows of complete days older than the cutoff that daily bars can do without:
+# the first, last, highest and lowest price of each day are kept.
+_REDUNDANT_ROWS_SQL = """
+    SELECT id FROM (
+        SELECT
+            id,
+            ROW_NUMBER() OVER (PARTITION BY date(timestamp) ORDER BY timestamp, id) AS first_n,
+            ROW_NUMBER() OVER (PARTITION BY date(timestamp) ORDER BY timestamp DESC, id DESC) AS last_n,
+            ROW_NUMBER() OVER (PARTITION BY date(timestamp) ORDER BY tala_price DESC, id) AS high_n,
+            ROW_NUMBER() OVER (PARTITION BY date(timestamp) ORDER BY tala_price, id) AS low_n
+        FROM price_history
+        WHERE timestamp < date('now', ?)
+          AND tala_price IS NOT NULL AND usd_price IS NOT NULL AND ounce_price IS NOT NULL
+    )
+    WHERE first_n > 1 AND last_n > 1 AND high_n > 1 AND low_n > 1
+"""
+
+
+def count_redundant_price_rows(days: int = 30, db_path: str | None = None) -> int:
+    """How many rows downsample_old_price_history would delete."""
+    with connection(db_path) as conn:
+        row = conn.execute(
+            f"SELECT COUNT(*) FROM ({_REDUNDANT_ROWS_SQL})",
+            (f"-{int(days)} days",),
+        ).fetchone()
+    return row[0]
+
+
+def downsample_old_price_history(days: int = 30, db_path: str | None = None) -> int:
+    """Thin old days to their open, close, high, and low rows. Returns rows deleted."""
+    with connection(db_path) as conn:
+        cursor = conn.execute(
+            f"DELETE FROM price_history WHERE id IN ({_REDUNDANT_ROWS_SQL})",
+            (f"-{int(days)} days",),
+        )
+        return cursor.rowcount
+
 
 def save_market_snapshot(
     tala,

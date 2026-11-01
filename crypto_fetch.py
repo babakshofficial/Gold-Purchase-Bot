@@ -2,12 +2,11 @@
 
 import logging
 import re
-import time
 from typing import Any
 
 import requests
-from bs4 import BeautifulSoup
 
+from channel_fetch import FetchBudget, post_texts_from_html
 from pricing import normalize
 
 logger = logging.getLogger("gold_bot")
@@ -114,42 +113,52 @@ def find_cryptopricefeed_post(messages: list[str]) -> str | None:
     return None
 
 
-def fetch_recent_posts(url: str, limit: int = MESSAGES_TO_SCAN, session: requests.Session | None = None) -> list[str]:
-    """Fetch the last N message texts from a Telegram public channel page."""
+def fetch_recent_posts(
+    url: str,
+    limit: int = MESSAGES_TO_SCAN,
+    session: requests.Session | None = None,
+    timeout: float = REQUEST_TIMEOUT,
+) -> list[str]:
+    """Fetch the last N recent message texts, newest first, from a public channel page."""
     headers = {"User-Agent": "Mozilla/5.0"}
     http = session or requests
-    r = http.get(url, headers=headers, timeout=REQUEST_TIMEOUT)
+    r = http.get(url, headers=headers, timeout=timeout)
     r.raise_for_status()
-    soup = BeautifulSoup(r.text, "html.parser")
-    msgs = soup.select("div.tgme_widget_message_text")
+    msgs = post_texts_from_html(r.text)
     if not msgs:
-        raise RuntimeError(f"No messages found at {url}")
+        raise RuntimeError(f"No recent messages found at {url}")
 
-    texts = []
-    for i in range(min(limit, len(msgs))):
-        msg_text = msgs[-(i + 1)].get_text("\n", strip=True)
-        if msg_text:
-            texts.append(msg_text)
-    return texts
+    return [text for text in reversed(msgs[-limit:]) if text]
 
 
-def _fetch_with_retries(url: str, limit: int, session: requests.Session) -> list[str]:
+def _fetch_with_retries(
+    url: str,
+    limit: int,
+    session: requests.Session,
+    budget: FetchBudget | None = None,
+) -> list[str]:
+    budget = budget or FetchBudget()
     last_error = None
     for attempt in range(MAX_FETCH_ATTEMPTS):
+        if budget.exhausted:
+            break
         try:
-            return fetch_recent_posts(url, limit=limit, session=session)
+            return fetch_recent_posts(url, limit=limit, session=session, timeout=budget.clip(REQUEST_TIMEOUT))
         except Exception as e:
             last_error = e
             logger.warning(f"Fetch attempt {attempt + 1}/{MAX_FETCH_ATTEMPTS} failed for {url}: {e}")
             if attempt < MAX_FETCH_ATTEMPTS - 1:
-                time.sleep(RETRY_BACKOFF_FACTOR ** attempt)
-    raise RuntimeError(f"Failed to fetch {url} after {MAX_FETCH_ATTEMPTS} attempts: {last_error}")
+                budget.sleep(RETRY_BACKOFF_FACTOR ** attempt)
+    raise RuntimeError(f"Failed to fetch {url} within {MAX_FETCH_ATTEMPTS} attempts: {last_error}")
 
 
-def fetch_arz247_market_prices(session: requests.Session | None = None) -> dict[str, dict[str, Any]]:
+def fetch_arz247_market_prices(
+    session: requests.Session | None = None,
+    budget: FetchBudget | None = None,
+) -> dict[str, dict[str, Any]]:
     """Fetch BTC/ETH/TRX/USDT from the latest arz_247 market post."""
     session = session or requests.Session()
-    messages = _fetch_with_retries(CRYPTO_CHANNEL_URL, MESSAGES_TO_SCAN, session)
+    messages = _fetch_with_retries(CRYPTO_CHANNEL_URL, MESSAGES_TO_SCAN, session, budget)
     market_post = find_market_post(messages)
     if not market_post:
         raise RuntimeError(
@@ -168,10 +177,13 @@ def fetch_arz247_market_prices(session: requests.Session | None = None) -> dict[
     return result
 
 
-def fetch_ecogold_usdt_price(session: requests.Session | None = None) -> dict[str, Any]:
+def fetch_ecogold_usdt_price(
+    session: requests.Session | None = None,
+    budget: FetchBudget | None = None,
+) -> dict[str, Any]:
     """Fetch USDT Toman price from ecogold_ir (fallback source)."""
     session = session or requests.Session()
-    messages = _fetch_recent_posts_safe(GOLD_CHANNEL_URL, MESSAGES_TO_SCAN, session)
+    messages = _fetch_with_retries(GOLD_CHANNEL_URL, MESSAGES_TO_SCAN, session, budget)
     for text in messages:
         toman = parse_ecogold_usdt(text)
         if toman is not None:
@@ -179,20 +191,14 @@ def fetch_ecogold_usdt_price(session: requests.Session | None = None) -> dict[st
     raise RuntimeError("USDT (تتر) not found in ecogold_ir posts")
 
 
-def _fetch_recent_posts_safe(url: str, limit: int, session: requests.Session) -> list[str]:
-    try:
-        return _fetch_with_retries(url, limit, session)
-    except Exception:
-        return fetch_recent_posts(url, limit=limit, session=session)
-
-
 def fetch_cryptopricefeed_btc_eth(
     session: requests.Session | None = None,
     usd_toman: float | None = None,
+    budget: FetchBudget | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Fetch BTC/ETH USD prices from @CryptoPriceFeed as fallback."""
     session = session or requests.Session()
-    messages = _fetch_with_retries(CRYPTO_PRICE_FEED_URL, MESSAGES_TO_SCAN, session)
+    messages = _fetch_with_retries(CRYPTO_PRICE_FEED_URL, MESSAGES_TO_SCAN, session, budget)
     post = find_cryptopricefeed_post(messages)
     if not post:
         # Also accept posts that only mention the channel handle
@@ -231,17 +237,18 @@ def fetch_crypto_prices(usd_toman: float | None = None) -> dict[str, dict[str, A
     Fallback: ecogold_ir for USDT when missing from arz_247.
     """
     session = requests.Session()
+    budget = FetchBudget()
     prices: dict[str, dict[str, Any]] = {}
 
     try:
-        prices.update(fetch_arz247_market_prices(session))
+        prices.update(fetch_arz247_market_prices(session, budget))
     except Exception as e:
         logger.error(f"Failed to fetch arz_247 crypto prices: {e}")
 
     missing_feed = [s for s in FEED_FALLBACK_SYMBOLS if s not in prices]
     if missing_feed:
         try:
-            feed = fetch_cryptopricefeed_btc_eth(session, usd_toman=usd_toman)
+            feed = fetch_cryptopricefeed_btc_eth(session, usd_toman=usd_toman, budget=budget)
             for symbol in missing_feed:
                 if symbol in feed:
                     prices[symbol] = feed[symbol]
@@ -256,7 +263,7 @@ def fetch_crypto_prices(usd_toman: float | None = None) -> dict[str, dict[str, A
     usdt_from_arz = None
     if "USDT" not in prices:
         try:
-            messages = _fetch_recent_posts_safe(CRYPTO_CHANNEL_URL, MESSAGES_TO_SCAN, session)
+            messages = _fetch_with_retries(CRYPTO_CHANNEL_URL, MESSAGES_TO_SCAN, session, budget)
             market_post = find_market_post(messages)
             if market_post:
                 usdt_from_arz = parse_arz247_coin(market_post, "USDT")
@@ -267,7 +274,7 @@ def fetch_crypto_prices(usd_toman: float | None = None) -> dict[str, dict[str, A
 
     if "USDT" not in prices:
         try:
-            eco = fetch_ecogold_usdt_price(session)
+            eco = fetch_ecogold_usdt_price(session, budget)
             usdt_entry: dict[str, Any] = {
                 "toman": eco["toman"],
                 "source": eco["source"],

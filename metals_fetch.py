@@ -5,15 +5,14 @@ from __future__ import annotations
 import logging
 import re
 import sqlite3
-import time
 from dataclasses import dataclass
 from typing import Any
 
 from db import connect
 
 import requests
-from bs4 import BeautifulSoup
 
+from channel_fetch import FETCH_BUDGET_SEC, FetchBudget, post_texts_from_html
 from pricing import normalize
 
 logger = logging.getLogger("gold_bot")
@@ -122,12 +121,6 @@ def parse_zarpay_post(text: str) -> tuple[float, float, float] | None:
     return gold, silver, copper
 
 
-def _messages_from_channel_html(html: str) -> list[str]:
-    soup = BeautifulSoup(html, "html.parser")
-    msgs = soup.select("div.tgme_widget_message_text")
-    return [m.get_text("\n", strip=True) for m in msgs]
-
-
 def scan_messages_for_metals(
     messages: list[str],
     *,
@@ -157,7 +150,7 @@ def fetch_metals_from_channel(
     headers = {"User-Agent": "Mozilla/5.0"}
     r = session.get(METALS_CHANNEL_URL, headers=headers, timeout=timeout)
     r.raise_for_status()
-    messages = _messages_from_channel_html(r.text)
+    messages = post_texts_from_html(r.text)
     if not messages:
         return None
     return scan_messages_for_metals(messages, messages_to_scan=messages_to_scan)
@@ -220,18 +213,20 @@ def fetch_metals_prices(
     messages_to_scan: int = DEFAULT_MESSAGES_TO_SCAN,
     persist: bool = True,
     persist_source: str = "zarpay724",
+    budget_sec: float = FETCH_BUDGET_SEC,
 ) -> MetalsPrices:
     """Live fetch from @Zarpay724, else last plausible row in metals_price_history."""
     own_session = session is None
     if own_session:
         session = requests.Session()
 
+    budget = FetchBudget(budget_sec)
     last_error: Exception | None = None
     for attempt in range(max_attempts):
         try:
             triple = fetch_metals_from_channel(
                 session,
-                timeout,
+                budget.clip(timeout),
                 messages_to_scan=messages_to_scan,
             )
             if triple is not None:
@@ -272,8 +267,10 @@ def fetch_metals_prices(
             last_error = e
             logger.error("Metals fetch unexpected error attempt %s: %s", attempt + 1, e)
 
+        if budget.exhausted:
+            break
         if attempt < max_attempts - 1:
-            time.sleep(backoff_factor**attempt)
+            budget.sleep(backoff_factor**attempt)
 
     fallback = last_metals_from_db(db_path)
     if fallback is not None:

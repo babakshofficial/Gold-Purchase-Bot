@@ -4,13 +4,10 @@ from __future__ import annotations
 
 import logging
 import re
-import time
 
 import requests
-from bs4 import BeautifulSoup
-from requests.adapters import HTTPAdapter
-from urllib3.util.retry import Retry
 
+from channel_fetch import FETCH_BUDGET_SEC, MAX_POST_AGE_SEC, FetchBudget, post_texts_from_html
 from pricing import normalize
 
 logger = logging.getLogger("gold_bot")
@@ -36,21 +33,6 @@ def parse_gold_post(text: str) -> tuple[int, float] | None:
     )
 
 
-def _session_with_retries(max_attempts: int, backoff_factor: float) -> requests.Session:
-    session = requests.Session()
-    retry = Retry(
-        total=max(0, max_attempts - 1),
-        status_forcelist=[429, 500, 502, 503, 504],
-        allowed_methods=["HEAD", "GET", "OPTIONS"],
-        backoff_factor=backoff_factor,
-        raise_on_status=False,
-    )
-    adapter = HTTPAdapter(max_retries=retry)
-    session.mount("http://", adapter)
-    session.mount("https://", adapter)
-    return session
-
-
 def fetch_and_parse_gold(
     max_attempts: int = DEFAULT_MAX_ATTEMPTS,
     *,
@@ -59,10 +41,13 @@ def fetch_and_parse_gold(
     session: requests.Session | None = None,
     url: str = GOLD_CHANNEL_URL,
     messages_to_scan: int = MESSAGES_TO_SCAN,
+    budget_sec: float = FETCH_BUDGET_SEC,
+    max_post_age_sec: float = MAX_POST_AGE_SEC,
 ) -> tuple[int, float]:
-    """Fetch gold data, trying several recent posts and HTTP retries."""
+    """Fetch gold data, trying several recent posts within one time budget."""
     headers = {"User-Agent": "Mozilla/5.0"}
-    session = session or _session_with_retries(max_attempts, backoff_factor)
+    session = session or requests.Session()
+    budget = FetchBudget(budget_sec)
     num_msgs_to_check = messages_to_scan
 
     for attempt in range(max_attempts):
@@ -73,17 +58,16 @@ def fetch_and_parse_gold(
                 max_attempts,
                 url,
             )
-            response = session.get(url, headers=headers, timeout=timeout)
+            response = session.get(url, headers=headers, timeout=budget.clip(timeout))
             response.raise_for_status()
 
-            soup = BeautifulSoup(response.text, "html.parser")
-            msgs = soup.select("div.tgme_widget_message_text")
+            msgs = post_texts_from_html(response.text, max_age_sec=max_post_age_sec)
             if not msgs:
-                raise RuntimeError("No messages found in Gold channel")
+                raise RuntimeError("No recent messages found in Gold channel")
 
             num_msgs_to_check = min(messages_to_scan, len(msgs))
             for i in range(num_msgs_to_check):
-                msg_text = msgs[-(i + 1)].get_text("\n", strip=True)
+                msg_text = msgs[-(i + 1)]
                 if msg_text and len(msg_text) > 20:
                     result = parse_gold_post(msg_text)
                     if result is not None:
@@ -126,11 +110,14 @@ def fetch_and_parse_gold(
                     f"Failed to fetch Gold data after {max_attempts} attempts due to an unexpected error: {exc}"
                 ) from exc
 
+        if budget.exhausted:
+            break
         if attempt < max_attempts - 1:
             wait_time = backoff_factor ** attempt
             logger.info("Waiting %s seconds before next Gold fetch attempt...", wait_time)
-            time.sleep(wait_time)
+            budget.sleep(wait_time)
 
     raise RuntimeError(
-        f"Gold price not found in the last {num_msgs_to_check} posts after {max_attempts} attempts."
+        f"Gold price not found in the last {num_msgs_to_check} posts "
+        f"within {max_attempts} attempts and {budget_sec:.0f}s."
     )

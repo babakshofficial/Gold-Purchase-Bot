@@ -5,9 +5,7 @@ import requests
 import asyncio
 import sqlite3
 import datetime
-from requests.adapters import HTTPAdapter
-from requests.packages.urllib3.util.retry import Retry
-from datetime import datetime, timedelta, time
+from datetime import datetime, timedelta, time, timezone
 from bs4 import BeautifulSoup
 import telegram.error
 from dotenv import load_dotenv
@@ -66,6 +64,7 @@ from io import BytesIO
 import numpy as np 
 from telegram.helpers import escape_markdown 
 import messages as msg
+from channel_fetch import MAX_POST_AGE_SEC
 from crypto_fetch import (
     CRYPTO_CHANNEL_USERNAME,
     STAGE1_SYMBOLS,
@@ -123,18 +122,21 @@ from alert_policy import (
     significant_side,
     significant_transition,
 )
-from price_store import save_market_snapshot
+from price_store import (
+    count_redundant_price_rows,
+    downsample_old_price_history,
+    save_market_snapshot,
+)
+from logging_config import setup_logging
+from time_utils import tehran_day_window, to_db_timestamp
+from update_processing import PerUserUpdateProcessor
 from signals import analyze_market, determine_verdict
 from market_indicators import calculate_market_indicators, trend_label_fa
 from price_outliers import delete_price_outliers, detect_price_outliers, format_outlier_summary
 
 load_dotenv()
 # ================= LOGGING =================
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
-    datefmt="%Y-%m-%d %H:%M:%S"
-)
+setup_logging()
 logger = logging.getLogger("gold_bot")
 
 # ================= CONFIG ==================
@@ -147,6 +149,12 @@ REQUEST_CONNECT_TIMEOUT = 10
 REQUEST_READ_TIMEOUT = 60 
 MAX_FETCH_ATTEMPTS = 5  
 RETRY_BACKOFF_FACTOR = 2 
+# Stored market prices older than this are not shown as current.
+DB_PRICE_FALLBACK_MAX_AGE_HOURS = 24
+# Alerts need newer posts than display does: ecogold_ir is quiet for up to ~12h overnight.
+ALERT_MAX_POST_AGE_SEC = 14 * 3600
+MAX_CONCURRENT_UPDATES = 16
+PRICE_DOWNSAMPLE_AFTER_DAYS = 30
 DEFAULT_BUY_THRESHOLD = 100_000
 DEFAULT_WAIT_THRESHOLD = 500_000
 ASK_AMOUNT = 1
@@ -574,9 +582,9 @@ def fetch_current_prices():
     """Fetch live prices or fall back to latest DB record."""
     try:
         tala, ounce = fetch_and_parse_gold()
-        usd_toman = fetch_and_parse_usd()
+        usd_toman, usd_stale = fetch_usd_with_freshness()
         if is_plausible_market_prices(tala, usd_toman, ounce):
-            return tala, ounce, usd_toman, False
+            return tala, ounce, usd_toman, usd_stale
         logger.warning(
             "Live prices failed sanity check: tala=%s usd=%s ounce=%s",
             tala,
@@ -591,7 +599,9 @@ def fetch_current_prices():
     c.execute(
         """SELECT tala_price, ounce_price, usd_price FROM price_history
            WHERE tala_price IS NOT NULL AND usd_price IS NOT NULL AND ounce_price IS NOT NULL
-           ORDER BY timestamp DESC LIMIT 40"""
+             AND timestamp >= datetime('now', ?)
+           ORDER BY timestamp DESC LIMIT 40""",
+        (f"-{DB_PRICE_FALLBACK_MAX_AGE_HOURS} hours",),
     )
     for tala, ounce, usd in c.fetchall():
         if is_plausible_market_prices(tala, usd, ounce):
@@ -656,7 +666,6 @@ def fetch_portfolio_market_prices():
     metals_stale = True
     try:
         metals = fetch_metals_prices(
-            session=requests_session_with_retries(),
             timeout=(REQUEST_CONNECT_TIMEOUT, REQUEST_READ_TIMEOUT),
             persist=True,
         )
@@ -672,7 +681,6 @@ def fetch_metals_for_display() -> tuple[MetalsPrices, bool]:
     """Metals prices for analysis, calc, and portfolio (persist on successful live fetch)."""
     try:
         metals = fetch_metals_prices(
-            session=requests_session_with_retries(),
             timeout=(REQUEST_CONNECT_TIMEOUT, REQUEST_READ_TIMEOUT),
             persist=True,
         )
@@ -751,7 +759,7 @@ def get_crypto_price_history(symbol: str, start_time: str, end_time: str):
            FROM crypto_price_history
            WHERE symbol = ? AND timestamp BETWEEN ? AND ?
            ORDER BY timestamp ASC''',
-        (symbol, start_time, end_time),
+        (symbol, to_db_timestamp(start_time), to_db_timestamp(end_time)),
     )
     results = c.fetchall()
     conn.close()
@@ -790,16 +798,7 @@ def fetch_current_crypto_prices():
     try:
         usd_toman = fetch_and_parse_usd()
     except Exception:
-        try:
-            conn = db_connect()
-            c = conn.cursor()
-            c.execute('SELECT usd_price FROM price_history ORDER BY timestamp DESC LIMIT 1')
-            row = c.fetchone()
-            conn.close()
-            if row and row[0]:
-                usd_toman = row[0]
-        except Exception:
-            pass
+        logger.warning("No USD rate available for crypto conversion")
 
     try:
         prices = fetch_crypto_prices(usd_toman=usd_toman)
@@ -892,11 +891,8 @@ def get_price_history_for_analysis_bot(hours=TREND_HOURS, current_difference=Non
 def get_price_history_by_timeframe(start_time, end_time):
     """Get price history for a specific time range from the database"""
 
-    start_dt = datetime.fromisoformat(start_time.replace('Z', '+00:00'))
-    end_dt = datetime.fromisoformat(end_time.replace('Z', '+00:00'))
-
-    start_str = start_dt.strftime('%Y-%m-%d %H:%M:%S')
-    end_str = end_dt.strftime('%Y-%m-%d %H:%M:%S')
+    start_str = to_db_timestamp(start_time)
+    end_str = to_db_timestamp(end_time)
 
     logger.info(f"get_price_history_by_timeframe: Querying DB for range (converted) {start_str} to {end_str}")
     conn = db_connect()
@@ -1030,17 +1026,6 @@ def export_price_history_to_csv(days=7):
         csv_content += ",".join(str(x) for x in price) + "\n"
     return csv_content
 
-def clear_old_price_history(days=30):
-    """Clear price history older than N days"""
-    conn = db_connect()
-    c = conn.cursor()
-    c.execute('''DELETE FROM price_history
-                 WHERE timestamp < datetime('now', '-' || ? || ' days')''', (days,))
-    deleted = c.rowcount
-    conn.commit()
-    conn.close()
-    return deleted
-
 def get_db_size():
     """Get database file size in MB"""
     path = resolve_db_path()
@@ -1074,46 +1059,56 @@ def fetch_latest_post(url: str, max_attempts: int = 10) -> str:
 
     return msgs[-1].get_text("\n", strip=True)
 
-def _last_plausible_usd_from_db() -> float | None:
-    return last_plausible_usd_from_db()
+class StalePriceError(RuntimeError):
+    """Live prices are required but only older data is available."""
 
 
-def fetch_and_parse_usd():
-    """Fetch USD in Toman from @nerkhedular (deal rate), with @tgjucurrency fallback."""
+def fetch_usd_with_freshness(max_post_age_sec: float = MAX_POST_AGE_SEC) -> tuple[float, bool]:
+    """Return (USD in Toman, is_stale) from @nerkhedular, @tgjucurrency, then the DB."""
     try:
         usd = fetch_usd_toman(
-            session=requests_session_with_retries(),
             max_attempts=MAX_FETCH_ATTEMPTS,
             timeout=(REQUEST_CONNECT_TIMEOUT, REQUEST_READ_TIMEOUT),
             backoff_factor=RETRY_BACKOFF_FACTOR,
+            max_post_age_sec=max_post_age_sec,
         )
         if is_plausible_usd_toman(usd):
-            return usd
+            return usd, False
         logger.warning("Live USD fetch returned implausible %s; trying DB fallback", usd)
     except Exception as e:
         logger.warning("Live USD fetch failed: %s", e)
-    fallback = _last_plausible_usd_from_db()
+    fallback = last_plausible_usd_from_db()
     if fallback is not None:
         logger.info("Using last plausible USD from DB: %s Toman", fallback)
-        return fallback
+        return fallback, True
     raise RuntimeError("No plausible USD price available")
 
 
-def fetch_live_gold_usd():
-    """Blocking gold + USD fetch. Call via asyncio.to_thread from handlers."""
+def fetch_and_parse_usd():
+    return fetch_usd_with_freshness()[0]
+
+
+def fetch_live_gold_usd(*, for_alerts: bool = False):
+    """Blocking gold + USD fetch. Call via asyncio.to_thread from handlers.
+
+    With for_alerts, raises StalePriceError instead of mixing live gold with a stored USD rate.
+    """
+    max_post_age_sec = ALERT_MAX_POST_AGE_SEC if for_alerts else MAX_POST_AGE_SEC
     tala, ounce = fetch_and_parse_gold(
         max_attempts=MAX_FETCH_ATTEMPTS,
         timeout=(REQUEST_CONNECT_TIMEOUT, REQUEST_READ_TIMEOUT),
         backoff_factor=RETRY_BACKOFF_FACTOR,
-        session=requests_session_with_retries(),
+        max_post_age_sec=max_post_age_sec,
     )
-    usd = fetch_and_parse_usd()
+    usd, usd_stale = fetch_usd_with_freshness(max_post_age_sec)
+    if for_alerts and usd_stale:
+        raise StalePriceError(f"USD rate is from the DB, not a post newer than {max_post_age_sec}s")
     return tala, ounce, usd
 
 
 def generate_price_chart():
     """Generate price comparison chart with Persian labels."""
-    end_time = datetime.now()
+    end_time = datetime.now(timezone.utc)
     start_time = end_time - timedelta(hours=24)
     history = get_price_history_by_timeframe(start_time.isoformat(), end_time.isoformat())
     if len(history) < 2:
@@ -1216,7 +1211,7 @@ def generate_usd_price_chart_by_timeframe(start_time, end_time):
     c.execute('''SELECT timestamp, usd_price
                  FROM price_history
                  WHERE timestamp BETWEEN ? AND ?
-                 ORDER BY timestamp ASC''', (start_time, end_time))
+                 ORDER BY timestamp ASC''', (to_db_timestamp(start_time), to_db_timestamp(end_time)))
     results = c.fetchall()
     conn.close()
     logger.info(f"generate_usd_price_chart_by_timeframe: Got {len(results)} data points from DB query.")
@@ -1245,7 +1240,7 @@ def generate_ounce_price_chart_by_timeframe(start_time, end_time):
     c.execute('''SELECT timestamp, ounce_price
                  FROM price_history
                  WHERE timestamp BETWEEN ? AND ?
-                 ORDER BY timestamp ASC''', (start_time, end_time))
+                 ORDER BY timestamp ASC''', (to_db_timestamp(start_time), to_db_timestamp(end_time)))
     results = c.fetchall()
     conn.close()
     logger.info(f"generate_ounce_price_chart_by_timeframe: Got {len(results)} data points from DB query.")
@@ -1266,30 +1261,11 @@ def generate_ounce_price_chart_by_timeframe(start_time, end_time):
     apply_rtl_xaxis(ax)
     return finalize_chart(fig)
 
-def requests_session_with_retries():
-    """Creates a requests session with retry strategy."""
-    session = requests.Session()
-
-    retry_strategy = Retry(
-        total=MAX_FETCH_ATTEMPTS - 1,  
-        status_forcelist=[429, 500, 502, 503, 504],  
-        allowed_methods=["HEAD", "GET", "OPTIONS"], 
-        backoff_factor=RETRY_BACKOFF_FACTOR, 
-        raise_on_status=False
-    )
-
-    adapter = HTTPAdapter(max_retries=retry_strategy)
-    session.mount("http://", adapter)
-    session.mount("https://", adapter)
-
-    return session
-
 async def send_daily_summary(context: ContextTypes.DEFAULT_TYPE):
     try:
         logger.info("Starting daily summary process.")
-        now = datetime.now()
-        start_of_period = datetime.combine(now.date() - timedelta(days=1), datetime.min.time())
-        end_of_period = datetime.combine(now.date() - timedelta(days=1), datetime.max.time())
+        summary_day = datetime.now(TEHRAN_TZ).date() - timedelta(days=1)
+        start_of_period, end_of_period = tehran_day_window(summary_day)
         conn = db_connect()
         c = conn.cursor()
         c.execute('''
@@ -1297,7 +1273,7 @@ async def send_daily_summary(context: ContextTypes.DEFAULT_TYPE):
             FROM price_history
             WHERE timestamp >= ? AND timestamp <= ?
             ORDER BY timestamp ASC
-        ''', (start_of_period.isoformat(), end_of_period.isoformat()))
+        ''', (start_of_period, end_of_period))
         period_data = c.fetchall()
         conn.close()
 
@@ -1327,7 +1303,7 @@ async def send_daily_summary(context: ContextTypes.DEFAULT_TYPE):
             WHERE timestamp >= ? AND timestamp <= ?
             ORDER BY timestamp DESC
             LIMIT 1
-        ''', (start_of_period.isoformat(), end_of_period.isoformat()))
+        ''', (start_of_period, end_of_period))
         last_fair_result = c.fetchone()
         conn.close()
 
@@ -1343,7 +1319,7 @@ async def send_daily_summary(context: ContextTypes.DEFAULT_TYPE):
                 WHERE timestamp < ?
                 ORDER BY timestamp DESC
                 LIMIT 1
-            ''', (start_of_period.isoformat(),))
+            ''', (start_of_period,))
             last_fair_before_period = c.fetchone()
             conn.close()
             if last_fair_before_period:
@@ -1354,7 +1330,7 @@ async def send_daily_summary(context: ContextTypes.DEFAULT_TYPE):
             bubble_percentage = ((close_price - last_fair_price) / last_fair_price) * 100
 
         summary_message = msg.daily_market_summary(
-            start_of_period.strftime('%Y-%m-%d'),
+            summary_day.strftime('%Y-%m-%d'),
             open_price, close_price, high_price, low_price,
             int(avg_price), total_change, change_percentage, bubble_percentage,
         )
@@ -1425,7 +1401,7 @@ def _diff_signal_color(diff: float) -> str:
 
 def generate_price_difference_chart(days=7):
     """Generate price difference trend chart with Persian labels."""
-    end_time = datetime.now()
+    end_time = datetime.now(timezone.utc)
     start_time = end_time - timedelta(days=days)
     history = get_price_history_by_timeframe(start_time.isoformat(), end_time.isoformat())
     if len(history) < 2:
@@ -2007,7 +1983,9 @@ async def gold_analysis(update: Update, context: ContextTypes.DEFAULT_TYPE, quer
         rsi_str = trend_info.get('rsi', 'N/A')
         volatility_str = trend_info.get('volatility', 'N/A')
 
-        save_price_history(tala, usd_toman, ounce, fair, var)
+        # A stale row saved under a new timestamp would later pass as fresh data.
+        if not stale:
+            save_price_history(tala, usd_toman, ounce, fair, var)
 
         silver_per_gram = None
         copper_per_gram = None
@@ -2337,7 +2315,7 @@ async def show_history_chart(update: Update, context: ContextTypes.DEFAULT_TYPE,
         return
 
     try:
-        now = datetime.now()
+        now = datetime.now(timezone.utc)
         if timeframe == '24h':
             start_time = (now - timedelta(hours=24)).isoformat()
             caption = "📈 نمودار تاریخچه قیمت (24 ساعت اخیر)"
@@ -2533,7 +2511,7 @@ async def show_crypto_chart(update: Update, context: ContextTypes.DEFAULT_TYPE, 
         await query.answer(msg.ERROR_INTERNAL, show_alert=True)
         return
 
-    now = datetime.now()
+    now = datetime.now(timezone.utc)
     if timeframe == "24h":
         start_time = (now - timedelta(hours=24)).isoformat()
         suffix = "(۲۴ ساعت اخیر)"
@@ -2725,11 +2703,7 @@ async def handle_chart_timeframe_selection(update: Update, context: ContextTypes
 
     timeframe_data = query.data
     origin_menu = context.user_data.get(STORE_PREV_MENU, NAV_MAIN)
-    now_local = datetime.now() 
-    local_tz = pytz.timezone('Asia/Tehran')
-    now_local_aware = local_tz.localize(now_local)
-    now_utc = now_local_aware.astimezone(pytz.utc)
-    now_utc_truncated = now_utc.replace(microsecond=0)
+    now_utc_truncated = datetime.now(timezone.utc).replace(microsecond=0)
     start_time_utc = None
     end_time_utc = now_utc_truncated.isoformat()
     caption_suffix = ""
@@ -3300,11 +3274,17 @@ def admin_db_keyboard(*, show_outlier_delete: bool = False):
             [InlineKeyboardButton(msg.BTN_DB_OUTLIERS_DELETE, callback_data="db_outliers_confirm")]
         )
     keyboard.extend([
-        [InlineKeyboardButton("🗑 پاک کردن تاریخچه قدیمی", callback_data="db_clean_old")],
+        [InlineKeyboardButton("🗑 فشرده‌سازی تاریخچه قدیمی", callback_data="db_clean_old")],
         [InlineKeyboardButton("📊 اطلاعات دیتابیس", callback_data="db_info")],
         back_row(NAV_ADMIN),
     ])
     return InlineKeyboardMarkup(keyboard)
+
+def admin_db_clean_confirm_keyboard():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("✅ بله، فشرده کن", callback_data="db_clean_old_confirm")],
+        [InlineKeyboardButton("❌ انصراف", callback_data="admin_db")],
+    ])
 
 def admin_export_keyboard():
     """Admin export data keyboard"""
@@ -3772,10 +3752,21 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
         await delete_message_safe(query.message)
         await show_menu(context, chat_id, NAV_ADMIN_DB, user)
     elif query.data == "db_clean_old":
-        deleted = clear_old_price_history(30)
-        await query.answer(f"✅ {deleted} رکورد پاک شد", show_alert=True)
-        await query.answer()
-        await admin_callback_handler(update, context)
+        redundant = count_redundant_price_rows(PRICE_DOWNSAMPLE_AFTER_DAYS)
+        await query.edit_message_text(
+            f"🗑 **فشرده‌سازی تاریخچه قدیمی‌تر از {PRICE_DOWNSAMPLE_AFTER_DAYS} روز**\n"
+            f"{redundant} رکورد حذف می‌شود.\n"
+            "قیمت اول، آخر، بیشترین و کمترین هر روز برای نمودار و آموزش مدل نگه داشته می‌شود.",
+            parse_mode="Markdown",
+            reply_markup=admin_db_clean_confirm_keyboard() if redundant else admin_db_keyboard(),
+        )
+    elif query.data == "db_clean_old_confirm":
+        deleted = downsample_old_price_history(PRICE_DOWNSAMPLE_AFTER_DAYS)
+        await query.edit_message_text(
+            f"✅ {deleted} رکورد حذف شد.",
+            reply_markup=admin_db_keyboard(),
+        )
+        await audit_log(context, user.id, user.username, "db_clean_old_confirm", f"deleted={deleted}")
     elif query.data == "db_outliers_scan":
         if not is_admin(query.from_user.id):
             await query.answer(msg.ERROR_ACCESS_DENIED, show_alert=True)
@@ -4332,7 +4323,7 @@ async def _send_user_alert(context, user_id, text, label):
 async def monitor_prices(context: ContextTypes.DEFAULT_TYPE):
     """Background task to monitor prices and send alerts when the signal changes."""
     try:
-        tala, ounce, usd_toman = await asyncio.to_thread(fetch_live_gold_usd)
+        tala, ounce, usd_toman = await asyncio.to_thread(fetch_live_gold_usd, for_alerts=True)
 
         if not is_plausible_market_prices(tala, usd_toman, ounce):
             fair = fair_gold_price(usd_toman, ounce)
@@ -4447,10 +4438,12 @@ async def monitor_prices(context: ContextTypes.DEFAULT_TYPE):
                     next_sig_at,
                 )
 
+    except StalePriceError as exc:
+        logger.warning("Monitor skipped alerts: %s", exc)
     except Exception:
         logger.exception("Price monitoring failed")
 
-    persist_crypto_snapshots()
+    await asyncio.to_thread(persist_crypto_snapshots)
 
 # ================= MAIN =================
 def main():
@@ -4465,6 +4458,7 @@ def main():
         ApplicationBuilder()
         .token(BOT_TOKEN)
         .request(tg_request)
+        .concurrent_updates(PerUserUpdateProcessor(MAX_CONCURRENT_UPDATES))
         .post_init(on_startup_train_and_changelog)
         .build()
     )
