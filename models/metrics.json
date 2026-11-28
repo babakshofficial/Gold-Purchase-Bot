@@ -33,10 +33,10 @@
     "n_refit": 137.0
   },
   "_meta": {
-    "trained_at": "2026-11-28T15:21:55.959635+00:00",
-    "duration_sec": 0.887694,
+    "trained_at": "2026-11-28T15:29:50.751384+00:00",
+    "duration_sec": 1.266788,
     "triggered_by": "bot_startup",
-    "row_samples": 22827,
+    "row_samples": 22828,
     "daily_samples": 196,
     "feature_count": 60,
     "backend": "xgboost",

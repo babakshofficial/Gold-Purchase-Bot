@@ -1,8 +1,8 @@
 {
-  "updated_at": "2026-11-28T15:21:55.963910+00:00",
+  "updated_at": "2026-11-28T15:29:50.753446+00:00",
   "state": "idle",
-  "last_success_at": "2026-11-28T15:21:55.959635+00:00",
-  "last_duration_sec": 0.887694,
+  "last_success_at": "2026-11-28T15:29:50.751384+00:00",
+  "last_duration_sec": 1.266788,
   "triggered_by": "bot_startup",
   "message": "Last training succeeded"
 }
