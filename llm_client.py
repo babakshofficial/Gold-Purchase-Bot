@@ -11,6 +11,12 @@ logger = logging.getLogger("gold_bot")
 
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 DEFAULT_OPENROUTER_MODEL = "google/gemini-2.5-flash"
+DEFAULT_OPENROUTER_REFERER = "https://t.me/gold_bot"
+
+
+def openrouter_referer() -> str:
+    """OpenRouter shows this as the app's site; set it to your bot's t.me link."""
+    return os.getenv("OPENROUTER_REFERER", "").strip() or DEFAULT_OPENROUTER_REFERER
 
 
 def openrouter_model() -> str:
@@ -36,7 +42,7 @@ async def openrouter_chat(
                 OPENROUTER_URL,
                 headers={
                     "Authorization": f"Bearer {api_key}",
-                    "HTTP-Referer": "https://t.me/gold_bot",
+                    "HTTP-Referer": openrouter_referer(),
                     "X-Title": title,
                 },
                 json={

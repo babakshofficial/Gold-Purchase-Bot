@@ -4578,14 +4578,14 @@ def main():
 
     # Regular commands
     app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("gold", lambda u, c: gold_analysis(u, c)))
-    app.add_handler(CommandHandler("predict", lambda u, c: predict_command(u, c)))
-    app.add_handler(CommandHandler("advise", lambda u, c: advise_command(u, c)))
-    app.add_handler(CommandHandler("history", lambda u, c: show_history_menu(u, c)))
-    app.add_handler(CommandHandler("settings", lambda u, c: settings_menu(u, c)))
-    app.add_handler(CommandHandler("help", lambda u, c: help_menu(u, c)))
-    app.add_handler(CommandHandler("about", lambda u, c: about_us(u, c)))
-    app.add_handler(CommandHandler("crypto", lambda u, c: crypto_menu(u, c)))
+    app.add_handler(CommandHandler("gold", gold_analysis))
+    app.add_handler(CommandHandler("predict", predict_command))
+    app.add_handler(CommandHandler("advise", advise_command))
+    app.add_handler(CommandHandler("history", show_history_menu))
+    app.add_handler(CommandHandler("settings", settings_menu))
+    app.add_handler(CommandHandler("help", help_menu))
+    app.add_handler(CommandHandler("about", about_us))
+    app.add_handler(CommandHandler("crypto", crypto_menu))
 
     setgoal_conv_handler = conversation(
         entry_points=[
@@ -4666,7 +4666,7 @@ def main():
     app.add_handler(portfolio_conv_handler)
 
     # Admin commands
-    app.add_handler(CommandHandler("admin", lambda u, c: admin_menu(u, c)))
+    app.add_handler(CommandHandler("admin", admin_menu))
     app.add_handler(CommandHandler("stats", admin_stats))
     app.add_handler(CommandHandler("test_audit", test_audit))
     app.add_handler(CommandHandler("health", admin_health_check))
