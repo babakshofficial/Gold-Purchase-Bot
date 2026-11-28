@@ -2,6 +2,8 @@
 
 from datetime import datetime
 
+from telegram.helpers import escape_markdown
+
 from pricing import MESGHAL_GRAMS
 
 
@@ -20,6 +22,7 @@ BTN_HISTORY = "🔍 تاریخچه قیمت"
 BTN_SETTINGS = "⚙️ تنظیمات"
 BTN_PORTFOLIO = "💼 دارایی من"
 BTN_CRYPTO = "🪙 ارزهای دیجیتال"
+BTN_CRYPTO_REFRESH = "🔄 به‌روزرسانی قیمت"
 BTN_ABOUT = "ℹ️ درباره ما"
 BTN_HELP = "📚 راهنما"
 BTN_BACK = "🔙 بازگشت"
@@ -836,6 +839,10 @@ def help_message() -> str:
 
 
 def about_message(usd_channel: str, gold_channel: str, crypto_channel: str = "arz_247") -> str:
+    # Channel names such as ecogold_ir hold "_", which legacy Markdown reads as italics.
+    usd_channel, gold_channel, crypto_channel = (
+        escape_markdown(name, version=1) for name in (usd_channel, gold_channel, crypto_channel)
+    )
     return (
         "ℹ️ **درباره ربات**\n\n"
         "این ربات قیمت طلای ۱۸ عیار را با ترکیب دلار آزاد و اونس جهانی تحلیل می‌کند، "

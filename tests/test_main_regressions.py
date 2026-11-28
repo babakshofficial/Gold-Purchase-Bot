@@ -538,3 +538,35 @@ class TestAdminVisibility(_DbTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestMenuButtons(unittest.IsolatedAsyncioTestCase):
+    def _styles(self, markup):
+        return {b.callback_data: b.style for row in markup.inline_keyboard for b in row}
+
+    def test_back_button_is_red(self):
+        self.assertEqual(main.back_row(main.NAV_MAIN)[0].style, main.STYLE_DANGER)
+
+    def test_main_menu_colors_and_admin_row(self):
+        with mock.patch.object(main, "ADMIN_IDS", [7]):
+            admin = self._styles(main.main_menu_keyboard(7))
+            user = self._styles(main.main_menu_keyboard(8))
+        self.assertEqual(admin["gold"], main.STYLE_SUCCESS)
+        self.assertEqual(admin["predict"], main.STYLE_PRIMARY)
+        self.assertEqual(admin["admin_menu"], main.STYLE_DANGER)
+        self.assertNotIn("admin_menu", user)
+
+    def test_settings_flags_are_green_only_when_on(self):
+        styles = self._styles(main.settings_menu_keyboard(1, main.NOTIF_BUY))
+        self.assertEqual(styles["toggle_notif_buy"], main.STYLE_SUCCESS)
+        self.assertIsNone(styles["toggle_notif_sell"])
+        self.assertEqual(styles["toggle_notif"], main.STYLE_DANGER)
+
+    async def test_non_admin_cannot_open_admin_submenus(self):
+        context = mock.Mock()
+        context.bot.send_message = mock.AsyncMock()
+        user = mock.Mock(id=8)
+        with mock.patch.object(main, "ADMIN_IDS", [7]):
+            for menu_id in main.ADMIN_NAV_IDS:
+                await main.show_menu(context, 8, menu_id, user)
+        context.bot.send_message.assert_not_called()

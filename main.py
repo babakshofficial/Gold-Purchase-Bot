@@ -1,4 +1,6 @@
 import os
+import csv
+import io
 import pytz
 import logging
 import requests
@@ -10,6 +12,7 @@ import telegram.error
 from telegram.helpers import escape_markdown
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
+    Application,
     ApplicationBuilder,
     CommandHandler,
     ContextTypes,
@@ -62,7 +65,6 @@ setup_matplotlib_persian()
 from dataclasses import replace
 from io import BytesIO
 import numpy as np 
-from telegram.helpers import escape_markdown 
 import messages as msg
 from channel_fetch import MAX_POST_AGE_SEC
 from crypto_fetch import (
@@ -176,8 +178,8 @@ ASK_AMOUNT = 1
 ASK_BROADCAST = 2
 ASK_DB_ACTION = 3
 ASK_EXPORT_DAYS = 4
-ASK_THRESHOLD_TYPE = 5 
-ASK_THRESHOLD_VALUE = 6 
+ASK_THRESHOLD_TYPE = 5
+ASK_THRESHOLD_VALUE = 6
 ASK_THRESHOLD_TYPE_SIGNIFICANT_MOVE = 7
 TREND_HOURS = 6 
 NOTIF_BUY = 1
@@ -186,7 +188,7 @@ NOTIF_SIGNIFICANT_MOVE = 4
 NOTIF_SUMMARY = 8
 NOTIF_PORTFOLIO = 16
 DEFAULT_NOTIFICATION_FLAGS = NOTIF_BUY
-ASK_CHART_TIMEFRAME = 7
+ASK_CHART_TIMEFRAME = 20
 ASK_PORTFOLIO_GOLD = 8
 ASK_PORTFOLIO_TOMAN = 9
 ASK_PORTFOLIO_USD = 10
@@ -199,7 +201,7 @@ ASK_PORTFOLIO_COPPER = 19
 ASK_SETGOAL_GOAL = 15
 ASK_SETGOAL_RISK = 16
 ASK_CHANGELOG_EDIT = 17
-ASK_BROADCAST_CONFIRM = 18
+ASK_BROADCAST_CONFIRM = 21
 
 PORTFOLIO_CRYPTO_KEYS = {
     "BTC": "portfolio_btc",
@@ -301,6 +303,9 @@ NAV_ADMIN_DB = "admin_db"
 NAV_ADMIN_EXPORT = "admin_export"
 NAV_ADMIN_BROADCAST = "admin_broadcast_menu"
 NAV_ADMIN_ML = "admin_ml"
+ADMIN_NAV_IDS = frozenset({
+    NAV_ADMIN, NAV_ADMIN_CHARTS, NAV_ADMIN_DB, NAV_ADMIN_EXPORT, NAV_ADMIN_BROADCAST, NAV_ADMIN_ML,
+})
 # ================= DATABASE =================
 def add_or_update_user(user_id, username, first_name):
     conn = db_connect()
@@ -774,6 +779,27 @@ def fetch_current_crypto_prices():
     raise RuntimeError("No crypto price data available")
 
 
+# Spreadsheet apps run cells starting with these as formulas.
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _csv_cell(value):
+    if value is None:
+        return ""
+    if isinstance(value, str) and value.startswith(_CSV_FORMULA_PREFIXES):
+        return "'" + value
+    return value
+
+
+def rows_to_csv(header, rows) -> str:
+    """Quoted CSV that is safe to open in Excel (user names can hold commas or formulas)."""
+    out = io.StringIO()
+    writer = csv.writer(out, lineterminator="\n")
+    writer.writerow(header)
+    writer.writerows([_csv_cell(v) for v in row] for row in rows)
+    return out.getvalue()
+
+
 def export_crypto_price_history_to_csv(days=7):
     conn = db_connect()
     c = conn.cursor()
@@ -786,10 +812,9 @@ def export_crypto_price_history_to_csv(days=7):
     )
     rows = c.fetchall()
     conn.close()
-    csv_content = "timestamp,symbol,usd_price,toman_price,change_24h_pct,source\n"
-    for row in rows:
-        csv_content += ",".join(str(x) if x is not None else "" for x in row) + "\n"
-    return csv_content
+    return rows_to_csv(
+        ("timestamp", "symbol", "usd_price", "toman_price", "change_24h_pct", "source"), rows
+    )
 
 def get_price_history(limit=24):
     """Fetch price history - Updated to include raw USD and Ounce"""
@@ -960,10 +985,10 @@ def export_users_to_csv():
                  buy_threshold, wait_threshold, created_at FROM users''')
     users = c.fetchall()
     conn.close()
-    csv_content = "user_id,username,first_name,notifications,buy_threshold,wait_threshold,created_at\n"
-    for user in users:
-        csv_content += ",".join(str(x) if x is not None else "" for x in user) + "\n"
-    return csv_content
+    return rows_to_csv(
+        ("user_id", "username", "first_name", "notifications", "buy_threshold", "wait_threshold", "created_at"),
+        users,
+    )
 
 def export_price_history_to_csv(days=7):
     """Export price history to CSV format"""
@@ -975,10 +1000,9 @@ def export_price_history_to_csv(days=7):
                  ORDER BY timestamp DESC''', (days,))
     prices = c.fetchall()
     conn.close()
-    csv_content = "timestamp,tala_price,usd_price,ounce_price,fair_price,difference,source\n"
-    for price in prices:
-        csv_content += ",".join(str(x) for x in price) + "\n"
-    return csv_content
+    return rows_to_csv(
+        ("timestamp", "tala_price", "usd_price", "ounce_price", "fair_price", "difference", "source"), prices
+    )
 
 def get_db_size():
     """Get database file size in MB"""
@@ -990,11 +1014,11 @@ def get_db_size():
     return 0
 
 # ================= HELPERS =================
-def escape_for_markdown_v2(text: str) -> str:
+def md(text) -> str:
+    """Escape outside text (errors, paths, names) for parse_mode="Markdown" (legacy V1)."""
     if text is None:
         return ""
-    text = str(text)
-    return escape_markdown(text, version=2)
+    return escape_markdown(str(text), version=1)
 
 def fetch_latest_post(url: str, max_attempts: int = 10) -> str:
     """Fetch latest post with content, checking multiple posts if needed"""
@@ -1466,11 +1490,21 @@ async def audit_log(context: ContextTypes.DEFAULT_TYPE, user_id, username, comma
         f"📤 Response Summary: {response_summary[:1000]}"
     )
 
+    send = _send_audit(context.bot, msg_text, user_id)
+    application = getattr(context, "application", None)
+    if isinstance(application, Application):
+        # In the background so a button reply never waits on the log channel.
+        application.create_task(send)
+    else:
+        await send
+
+
+async def _send_audit(bot, text: str, user_id) -> None:
     try:
-        await context.bot.send_message(chat_id=PRIVATE_CHANNEL_ID, text=msg_text)
-        logger.info(f"Audit log sent for user {user_id}")
+        await bot.send_message(chat_id=PRIVATE_CHANNEL_ID, text=text)
+        logger.debug("Audit log sent for user %s", user_id)
     except Exception as e:
-        logger.error(f"Audit send failed for user {user_id}: {e}")
+        logger.error("Audit send failed for user %s: %s", user_id, e)
 
 # ================= NAVIGATION =================
 
@@ -1478,8 +1512,18 @@ def nav_back(target: str) -> str:
     return f"nav_back:{target}"
 
 
+# Telegram button colors (Bot API 9.4). Clients from before Feb 2026 show plain buttons.
+STYLE_PRIMARY = "primary"  # blue
+STYLE_SUCCESS = "success"  # green
+STYLE_DANGER = "danger"    # red
+
+
+def btn(text: str, data: str, style: str | None = None) -> InlineKeyboardButton:
+    return InlineKeyboardButton(text, callback_data=data, style=style)
+
+
 def back_row(target: str):
-    return [InlineKeyboardButton(msg.BTN_BACK, callback_data=nav_back(target))]
+    return [btn(msg.BTN_BACK, nav_back(target), STYLE_DANGER)]
 
 
 def kb_back(target: str) -> InlineKeyboardMarkup:
@@ -1580,6 +1624,10 @@ def main_menu_text(user_id: int) -> str:
 
 
 async def show_menu(context: ContextTypes.DEFAULT_TYPE, chat_id: int, menu_id: str, user):
+    # nav_back:<id> callbacks reach here before the admin gate in button_callback.
+    if menu_id in ADMIN_NAV_IDS and not is_admin(user.id):
+        logger.warning("Non-admin %s tried to open admin menu %s", user.id, menu_id)
+        return
     if menu_id == NAV_MAIN:
         await context.bot.send_message(
             chat_id,
@@ -1719,24 +1767,24 @@ async def open_menu_from_callback(update: Update, context: ContextTypes.DEFAULT_
 # ================= INLINE KEYBOARDS =================
 def main_menu_keyboard(user_id: int | None = None):
     keyboard = [
-        [InlineKeyboardButton(msg.BTN_ANALYSIS, callback_data="gold")],
-        [InlineKeyboardButton(msg.BTN_ADVISE, callback_data="advise"),
-         InlineKeyboardButton(msg.BTN_PREDICT, callback_data="predict")],
-        [InlineKeyboardButton(msg.BTN_SETGOAL, callback_data="setgoal")],
-        [InlineKeyboardButton(msg.BTN_CALC, callback_data="calc")],
-        [InlineKeyboardButton(msg.BTN_PORTFOLIO, callback_data="portfolio")],
-        [InlineKeyboardButton(msg.BTN_CRYPTO, callback_data="crypto_menu")],
-        [InlineKeyboardButton(msg.BTN_CHARTS, callback_data="charts_menu")],
-        [InlineKeyboardButton(msg.BTN_HISTORY, callback_data="history_menu"),
-         InlineKeyboardButton(msg.BTN_SETTINGS, callback_data="settings")],
-        [InlineKeyboardButton(msg.BTN_ABOUT, callback_data="about_us")],
-        [InlineKeyboardButton(msg.BTN_HELP, callback_data="help")],
+        [btn(msg.BTN_ANALYSIS, "gold", STYLE_SUCCESS)],
+        [btn(msg.BTN_ADVISE, "advise", STYLE_PRIMARY),
+         btn(msg.BTN_PREDICT, "predict", STYLE_PRIMARY)],
+        [btn(msg.BTN_PORTFOLIO, "portfolio", STYLE_PRIMARY),
+         btn(msg.BTN_SETGOAL, "setgoal", STYLE_PRIMARY)],
+        [btn(msg.BTN_CRYPTO, "crypto_menu"),
+         btn(msg.BTN_CHARTS, "charts_menu")],
+        [btn(msg.BTN_HISTORY, "history_menu"),
+         btn(msg.BTN_CALC, "calc")],
+        [btn(msg.BTN_SETTINGS, "settings"),
+         btn(msg.BTN_HELP, "help"),
+         btn(msg.BTN_ABOUT, "about_us")],
     ]
     if user_id is not None and is_admin(user_id):
         keyboard.append(
             [
-                InlineKeyboardButton(msg.BTN_ADMIN_ML, callback_data="admin_ml"),
-                InlineKeyboardButton(msg.BTN_ADMIN_PANEL, callback_data="admin_menu"),
+                btn(msg.BTN_ADMIN_ML, "admin_ml", STYLE_DANGER),
+                btn(msg.BTN_ADMIN_PANEL, "admin_menu", STYLE_DANGER),
             ]
         )
     return InlineKeyboardMarkup(keyboard)
@@ -1755,15 +1803,15 @@ def setgoal_goal_keyboard():
 
 def setgoal_risk_keyboard():
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton(msg.BTN_RISK_CONS, callback_data="risk:conservative")],
-        [InlineKeyboardButton(msg.BTN_RISK_MED, callback_data="risk:medium")],
-        [InlineKeyboardButton(msg.BTN_RISK_AGG, callback_data="risk:aggressive")],
+        [btn(msg.BTN_RISK_CONS, "risk:conservative", STYLE_SUCCESS)],
+        [btn(msg.BTN_RISK_MED, "risk:medium", STYLE_PRIMARY)],
+        [btn(msg.BTN_RISK_AGG, "risk:aggressive", STYLE_DANGER)],
         back_row(NAV_MAIN),
     ])
 
 def portfolio_keyboard():
     keyboard = [
-        [InlineKeyboardButton(msg.BTN_UPDATE_PORTFOLIO, callback_data="portfolio_update")],
+        [btn(msg.BTN_UPDATE_PORTFOLIO, "portfolio_update", STYLE_PRIMARY)],
         back_row(NAV_MAIN),
     ]
     return InlineKeyboardMarkup(keyboard)
@@ -1772,7 +1820,7 @@ def portfolio_setup_keyboard(back_target=NAV_PORTFOLIO, show_continue=False, ste
     rows = []
     if show_continue and step_id:
         rows.append([
-            InlineKeyboardButton(msg.BTN_PORTFOLIO_CONTINUE, callback_data=f"portfolio_keep:{step_id}")
+            btn(msg.BTN_PORTFOLIO_CONTINUE, f"portfolio_keep:{step_id}", STYLE_SUCCESS)
         ])
     rows.append(back_row(back_target))
     return InlineKeyboardMarkup(rows)
@@ -1780,9 +1828,9 @@ def portfolio_setup_keyboard(back_target=NAV_PORTFOLIO, show_continue=False, ste
 def charts_menu_keyboard():
     """Keyboard for the charts sub-menu."""
     keyboard = [
-        [InlineKeyboardButton(msg.BTN_CHART_GOLD, callback_data="chart")],
-        [InlineKeyboardButton(msg.BTN_CHART_USD, callback_data="usd_chart")],
-        [InlineKeyboardButton(msg.BTN_CHART_OUNCE, callback_data="ounce_chart")],
+        [btn(msg.BTN_CHART_GOLD, "chart", STYLE_SUCCESS)],
+        [btn(msg.BTN_CHART_USD, "usd_chart", STYLE_PRIMARY),
+         btn(msg.BTN_CHART_OUNCE, "ounce_chart", STYLE_PRIMARY)],
         [InlineKeyboardButton(msg.BTN_CRYPTO_BTC, callback_data="crypto_chart:BTC"),
          InlineKeyboardButton(msg.BTN_CRYPTO_ETH, callback_data="crypto_chart:ETH")],
         [InlineKeyboardButton(msg.BTN_CRYPTO_TRX, callback_data="crypto_chart:TRX"),
@@ -1812,14 +1860,18 @@ def settings_menu_keyboard(notifications_on, notification_flags):
     summ_on = "📅" if notification_flags & NOTIF_SUMMARY else "⚪️"
     port_on = "💼" if notification_flags & NOTIF_PORTFOLIO else "⚪️"
 
+    def flag_style(flag):
+        return STYLE_SUCCESS if notification_flags & flag else None
+
     keyboard = [
-        [InlineKeyboardButton(notif_text, callback_data="toggle_notif")],
-        [InlineKeyboardButton(f"{buy_on} اعلان خرید", callback_data="toggle_notif_buy")],
-        [InlineKeyboardButton(f"{sell_on} اعلان فروش", callback_data="toggle_notif_sell")],
-        [InlineKeyboardButton(f"{move_on} حرکت قیمت", callback_data="toggle_notif_move")],
-        [InlineKeyboardButton(f"{summ_on} خلاصه روزانه بازار", callback_data="toggle_notif_summary")],
-        [InlineKeyboardButton(f"{port_on} گزارش روزانه دارایی", callback_data="toggle_notif_portfolio")],
-        [InlineKeyboardButton(msg.BTN_SET_THRESHOLDS, callback_data="set_thresholds")],
+        # Shows the action: red "turn off" while on, green "turn on" while off.
+        [btn(notif_text, "toggle_notif", STYLE_DANGER if notifications_on else STYLE_SUCCESS)],
+        [btn(f"{buy_on} اعلان خرید", "toggle_notif_buy", flag_style(NOTIF_BUY)),
+         btn(f"{sell_on} اعلان فروش", "toggle_notif_sell", flag_style(NOTIF_SELL))],
+        [btn(f"{move_on} حرکت قیمت", "toggle_notif_move", flag_style(NOTIF_SIGNIFICANT_MOVE))],
+        [btn(f"{summ_on} خلاصه روزانه بازار", "toggle_notif_summary", flag_style(NOTIF_SUMMARY))],
+        [btn(f"{port_on} گزارش روزانه دارایی", "toggle_notif_portfolio", flag_style(NOTIF_PORTFOLIO))],
+        [btn(msg.BTN_SET_THRESHOLDS, "set_thresholds", STYLE_PRIMARY)],
         back_row(NAV_MAIN),
     ]
     return InlineKeyboardMarkup(keyboard)
@@ -1836,7 +1888,7 @@ def history_menu_keyboard():
 
 def crypto_menu_keyboard():
     keyboard = [
-        [InlineKeyboardButton("🔄 به‌روزرسانی قیمت", callback_data="crypto_refresh")],
+        [btn(msg.BTN_CRYPTO_REFRESH, "crypto_refresh", STYLE_PRIMARY)],
         [
             InlineKeyboardButton(msg.BTN_CRYPTO_BTC, callback_data="crypto_chart:BTC"),
             InlineKeyboardButton(msg.BTN_CRYPTO_ETH, callback_data="crypto_chart:ETH"),
@@ -1864,9 +1916,9 @@ def crypto_chart_timeframe_keyboard(symbol: str):
 def thresholds_menu_keyboard():
     """Keyboard for selecting which threshold to set"""
     keyboard = [
-        [InlineKeyboardButton(msg.BTN_THRESHOLD_BUY, callback_data="set_buy_threshold")],
-        [InlineKeyboardButton(msg.BTN_THRESHOLD_SELL, callback_data="set_wait_threshold")],
-        [InlineKeyboardButton(msg.BTN_THRESHOLD_MOVE, callback_data="set_significant_move_threshold")],
+        [btn(msg.BTN_THRESHOLD_BUY, "set_buy_threshold", STYLE_SUCCESS)],
+        [btn(msg.BTN_THRESHOLD_SELL, "set_wait_threshold", STYLE_DANGER)],
+        [btn(msg.BTN_THRESHOLD_MOVE, "set_significant_move_threshold", STYLE_PRIMARY)],
         back_row(NAV_SETTINGS),
     ]
     return InlineKeyboardMarkup(keyboard)
@@ -3172,7 +3224,8 @@ async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE
     elif context.user_data.get('setting_threshold'):
         return await set_threshold_value(update, context)
     else:
-        await audit_log(context, user.id, user.username, f"Text Message: {user_text}", "Received text message outside of a conversation. Ignored.")
+        # Only the length: free text can hold anything the user did not mean to share.
+        await audit_log(context, user.id, user.username, f"Text Message ({len(user_text or '')} chars)", "Received text message outside of a conversation. Ignored.")
 
 # ================= ADMIN COMMANDS =================
 def is_admin(user_id):
@@ -3187,10 +3240,10 @@ def admin_keyboard():
          InlineKeyboardButton(msg.BTN_ADMIN_CHARTS, callback_data="admin_charts")],
         [InlineKeyboardButton(msg.BTN_ADMIN_DB, callback_data="admin_db"),
          InlineKeyboardButton(msg.BTN_ADMIN_EXPORT, callback_data="admin_export")],
-        [InlineKeyboardButton(msg.BTN_ADMIN_BROADCAST, callback_data="admin_broadcast_menu")],
-        [InlineKeyboardButton(msg.BTN_ADMIN_CHANGELOG, callback_data="admin_changelog")],
-        [InlineKeyboardButton(msg.BTN_ADMIN_ML, callback_data="admin_ml")],
-        [InlineKeyboardButton(msg.BTN_ADMIN_HEALTH, callback_data="admin_health_check")],
+        [btn(msg.BTN_ADMIN_BROADCAST, "admin_broadcast_menu", STYLE_PRIMARY)],
+        [btn(msg.BTN_ADMIN_CHANGELOG, "admin_changelog", STYLE_PRIMARY),
+         btn(msg.BTN_ADMIN_ML, "admin_ml", STYLE_PRIMARY)],
+        [btn(msg.BTN_ADMIN_HEALTH, "admin_health_check", STYLE_SUCCESS)],
         back_row(NAV_MAIN),
     ]
     return InlineKeyboardMarkup(keyboard)
@@ -3202,8 +3255,8 @@ def admin_ml_keyboard():
         [InlineKeyboardButton(msg.BTN_ADMIN_ML_METRICS, callback_data="ml_metrics")],
         [InlineKeyboardButton(msg.BTN_ADMIN_ML_HISTORY, callback_data="ml_history")],
         [InlineKeyboardButton(msg.BTN_ADMIN_ML_PREDICT, callback_data="ml_predict_test")],
-        [InlineKeyboardButton(msg.BTN_ADMIN_ML_TRAIN, callback_data="ml_train")],
-        [InlineKeyboardButton(msg.BTN_ADMIN_ML_CLEAR, callback_data="ml_clear_ask")],
+        [btn(msg.BTN_ADMIN_ML_TRAIN, "ml_train", STYLE_SUCCESS)],
+        [btn(msg.BTN_ADMIN_ML_CLEAR, "ml_clear_ask", STYLE_DANGER)],
         back_row(NAV_ADMIN),
     ]
     return InlineKeyboardMarkup(keyboard)
@@ -3211,7 +3264,7 @@ def admin_ml_keyboard():
 
 def admin_ml_clear_confirm_keyboard():
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("✅ بله، پاک کن", callback_data="ml_clear_confirm")],
+        [btn("✅ بله، پاک کن", "ml_clear_confirm", STYLE_DANGER)],
         [InlineKeyboardButton("❌ انصراف", callback_data="admin_ml")],
         back_row(NAV_ADMIN_ML),
     ])
@@ -3233,10 +3286,10 @@ def admin_db_keyboard(*, show_outlier_delete: bool = False):
     ]
     if show_outlier_delete:
         keyboard.append(
-            [InlineKeyboardButton(msg.BTN_DB_OUTLIERS_DELETE, callback_data="db_outliers_confirm")]
+            [btn(msg.BTN_DB_OUTLIERS_DELETE, "db_outliers_confirm", STYLE_DANGER)]
         )
     keyboard.extend([
-        [InlineKeyboardButton("🗑 فشرده‌سازی تاریخچه قدیمی", callback_data="db_clean_old")],
+        [btn("🗑 فشرده‌سازی تاریخچه قدیمی", "db_clean_old", STYLE_DANGER)],
         [InlineKeyboardButton("📊 اطلاعات دیتابیس", callback_data="db_info")],
         back_row(NAV_ADMIN),
     ])
@@ -3244,7 +3297,7 @@ def admin_db_keyboard(*, show_outlier_delete: bool = False):
 
 def admin_db_clean_confirm_keyboard():
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("✅ بله، فشرده کن", callback_data="db_clean_old_confirm")],
+        [btn("✅ بله، فشرده کن", "db_clean_old_confirm", STYLE_DANGER)],
         [InlineKeyboardButton("❌ انصراف", callback_data="admin_db")],
     ])
 
@@ -3263,8 +3316,8 @@ def admin_export_keyboard():
 def admin_broadcast_menu_keyboard():
     """Admin broadcast menu keyboard"""
     keyboard = [
-        [InlineKeyboardButton("📢 ارسال همگانی", callback_data="admin_broadcast_general")],
-        [InlineKeyboardButton("🎯 ارسال هدفمند", callback_data="admin_broadcast_targeted")],
+        [btn("📢 ارسال همگانی", "admin_broadcast_general", STYLE_PRIMARY)],
+        [btn("🎯 ارسال هدفمند", "admin_broadcast_targeted", STYLE_PRIMARY)],
         back_row(NAV_ADMIN),
     ]
     return InlineKeyboardMarkup(keyboard)
@@ -3340,7 +3393,7 @@ async def admin_health_check(update: Update, context: ContextTypes.DEFAULT_TYPE,
         conn.close()
         health_status.append("✅ دیتابیس: قابل دسترسی")
     except Exception as e:
-        health_status.append(f"❌ دیتابیس: خطا - {e}")
+        health_status.append(f"❌ دیتابیس: خطا - {md(e)}")
 
     try:
         tala, ounce = await asyncio.to_thread(fetch_and_parse_gold)
@@ -3352,13 +3405,13 @@ async def admin_health_check(update: Update, context: ContextTypes.DEFAULT_TYPE,
         else:
             health_status.append(f"✅ جذب داده: موفق (USD: {usd_toman:.0f}, Gold: {tala}, Ounce: {ounce})")
     except Exception as e:
-        health_status.append(f"❌ جذب داده: خطا - {e}")
+        health_status.append(f"❌ جذب داده: خطا - {md(e)}")
 
     try:
         crypto_prices = await asyncio.to_thread(fetch_crypto_prices, last_plausible_usd_from_db())
         health_status.append(crypto_health_line(crypto_prices))
     except Exception as e:
-        health_status.append(f"❌ ارز دیجیتال: خطا - {e}")
+        health_status.append(f"❌ ارز دیجیتال: خطا - {md(e)}")
 
     for problem in freshness_problem_lines(data_freshness_problems(STAGE1_SYMBOLS)):
         health_status.append(f"⚠️ داده قدیمی: {problem}")
@@ -3371,16 +3424,16 @@ async def admin_health_check(update: Update, context: ContextTypes.DEFAULT_TYPE,
         else:
             health_status.append("⚠️ مدل پیش‌بینی: آموزش ندیده (python train_models.py)")
     except Exception as e:
-        health_status.append(f"❌ مدل پیش‌بینی: خطا - {e}")
+        health_status.append(f"❌ مدل پیش‌بینی: خطا - {md(e)}")
 
     try:
         if PRIVATE_CHANNEL_ID:
             await context.bot.send_message(chat_id=PRIVATE_CHANNEL_ID, text="🧪 Health Check Ping")
-            health_status.append(f"✅ کانال لاگ: قابل دسترسی ({PRIVATE_CHANNEL_ID})")
+            health_status.append(f"✅ کانال لاگ: قابل دسترسی ({md(PRIVATE_CHANNEL_ID)})")
         else:
             health_status.append("❌ کانال لاگ: تنظیم نشده (PRIVATE_CHANNEL_ID)")
     except Exception as e:
-        health_status.append(f"❌ کانال لاگ: خطا - {e}")
+        health_status.append(f"❌ کانال لاگ: خطا - {md(e)}")
 
     response = "🔍 **چک سلامت ربات**\n" + "\n".join(health_status)
 
@@ -3411,14 +3464,15 @@ async def test_audit(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not PRIVATE_CHANNEL_ID:
         await update.message.reply_text(
             "❌ **خطا در تنظیمات**\n"
-            "PRIVATE_CHANNEL_ID تنظیم نشده است.\n"
-            "لطفاً آن را در فایل .env تنظیم کنید."
+            "PRIVATE\\_CHANNEL\\_ID تنظیم نشده است.\n"
+            "لطفاً آن را در فایل .env تنظیم کنید.",
+            parse_mode="Markdown",
         )
         return
 
     test_msg = (
         "🧪 **تست ارسال لاگ**\n"
-        f"👤 ادمین: {user.username} ({user.id})\n"
+        f"👤 ادمین: {md(user.username)} ({user.id})\n"
         f"⏰ زمان: {datetime.now(TEHRAN_TZ).strftime('%Y-%m-%d %H:%M:%S')}\n"
         "این یک پیام تست است."
     )
@@ -3430,16 +3484,17 @@ async def test_audit(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         await update.message.reply_text(
             "✅ **تست موفق**\n"
-            f"پیام با موفقیت به کانال {PRIVATE_CHANNEL_ID} ارسال شد.\n"
-            "لاگ‌ها باید کار کنند."
+            f"پیام با موفقیت به کانال {md(PRIVATE_CHANNEL_ID)} ارسال شد.\n"
+            "لاگ‌ها باید کار کنند.",
+            parse_mode="Markdown",
         )
         await audit_log(context, user.id, user.username, user_msg, "Audit log test successful")
     except Exception as e:
         await update.message.reply_text(
             f"❌ **تست ناموفق**\n"
-            f"خطا: `{str(e)}`\n"
+            f"خطا: {md(e)}\n"
             "**راهنمای رفع مشکل:**\n"
-            "1. مطمئن شوید PRIVATE_CHANNEL_ID صحیح است\n"
+            "1. مطمئن شوید PRIVATE\\_CHANNEL\\_ID صحیح است\n"
             "2. ربات باید ادمین کانال باشد\n"
             "3. ID کانال باید با - شروع شود (مثلاً -1001234567890)\n"
             "4. برای گرفتن ID کانال، پیامی را forward کنید به @userinfobot",
@@ -3800,25 +3855,18 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
         date_range = c.fetchone()
         conn.close()
 
-        db_size_escaped = escape_for_markdown_v2(f"{db_size:.2f}")
-        db_path_escaped = escape_for_markdown_v2(resolve_db_path())
-        user_count_escaped = escape_for_markdown_v2(str(user_count))
-        price_count_escaped = escape_for_markdown_v2(str(price_count))
-
         response = (
             "📊 **اطلاعات دیتابیس**\n"
-            f"💾 حجم: {db_size_escaped} MB\n"
-            f"📁 مسیر: {db_path_escaped}\n"
+            f"💾 حجم: {db_size:.2f} MB\n"
+            f"📁 مسیر: {md(resolve_db_path())}\n"
             f"**جداول:**\n"
-            f"👥 Users: {user_count_escaped} رکورد\n"
-            f"💰 Price History: {price_count_escaped} رکورد\n"
+            f"👥 Users: {user_count} رکورد\n"
+            f"💰 Price History: {price_count} رکورد\n"
         )
         if date_range[0]:
-            start_date_escaped = escape_for_markdown_v2(date_range[0]) if date_range[0] else ""
-            end_date_escaped = escape_for_markdown_v2(date_range[1]) if date_range[1] else ""
-            response += f"📅 بازه زمانی: {start_date_escaped} تا {end_date_escaped}"
+            response += f"📅 بازه زمانی: {md(date_range[0])} تا {md(date_range[1])}"
 
-        await query.edit_message_text(response, parse_mode="MarkdownV2", reply_markup=admin_db_keyboard())
+        await query.edit_message_text(response, parse_mode="Markdown", reply_markup=admin_db_keyboard())
 
     elif query.data == "admin_export":
         chat_id = query.message.chat_id
@@ -3915,8 +3963,8 @@ async def admin_broadcast_preview(update: Update, context: ContextTypes.DEFAULT_
         f"{preview}\n\n{msg.ADMIN_BROADCAST_CONFIRM}",
         reply_markup=InlineKeyboardMarkup(
             [
-                [InlineKeyboardButton("✅ ارسال", callback_data="broadcast_confirm")],
-                [InlineKeyboardButton("❌ لغو", callback_data="broadcast_cancel")],
+                [btn("✅ ارسال", "broadcast_confirm", STYLE_SUCCESS)],
+                [btn("❌ لغو", "broadcast_cancel", STYLE_DANGER)],
             ]
         ),
     )
@@ -3956,12 +4004,12 @@ async def admin_broadcast_send(update: Update, context: ContextTypes.DEFAULT_TYP
 def changelog_prompt_keyboard():
     return InlineKeyboardMarkup(
         [
-            [InlineKeyboardButton(msg.BTN_CHANGELOG_SEND, callback_data="changelog_send")],
+            [btn(msg.BTN_CHANGELOG_SEND, "changelog_send", STYLE_SUCCESS)],
             [
-                InlineKeyboardButton(msg.BTN_CHANGELOG_EDIT, callback_data="changelog_edit"),
-                InlineKeyboardButton(msg.BTN_CHANGELOG_REGEN, callback_data="changelog_regen"),
+                btn(msg.BTN_CHANGELOG_EDIT, "changelog_edit", STYLE_PRIMARY),
+                btn(msg.BTN_CHANGELOG_REGEN, "changelog_regen", STYLE_PRIMARY),
             ],
-            [InlineKeyboardButton(msg.BTN_CHANGELOG_SKIP, callback_data="changelog_skip")],
+            [btn(msg.BTN_CHANGELOG_SKIP, "changelog_skip", STYLE_DANGER)],
             back_row(NAV_ADMIN),
         ]
     )
