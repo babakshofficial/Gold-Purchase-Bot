@@ -3,11 +3,9 @@ import csv
 import io
 import pytz
 import logging
-import requests
 import asyncio
 import datetime
 from datetime import datetime, timedelta, time, timezone
-from bs4 import BeautifulSoup
 import telegram.error
 from telegram.helpers import escape_markdown
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
@@ -82,6 +80,7 @@ from db import (
     resolve_db_path,
 )
 from db import connect as db_connect
+from db import connection as db_session
 from gold_fetch import (
     GOLD_CHANNEL_URL,
     GOLD_CHANNEL_USERNAME,
@@ -154,7 +153,6 @@ BOT_TOKEN = os.getenv('BOT_TOKEN')
 USD_CHANNEL_USERNAME = USD_CHANNEL_PRIMARY
 PRIVATE_CHANNEL_ID = os.getenv('PRIVATE_CHANNEL_ID')
 ADMIN_IDS = [int(x) for x in os.getenv('ADMIN_IDS', '').split(',') if x]
-REQUEST_TIMEOUT = 30
 REQUEST_CONNECT_TIMEOUT = 10 
 REQUEST_READ_TIMEOUT = 60 
 MAX_FETCH_ATTEMPTS = 5  
@@ -308,30 +306,26 @@ ADMIN_NAV_IDS = frozenset({
 })
 # ================= DATABASE =================
 def add_or_update_user(user_id, username, first_name):
-    conn = db_connect()
-    c = conn.cursor()
-    c.execute('SELECT user_id FROM users WHERE user_id = ?', (user_id,))
-    exists = c.fetchone()
-    if exists:
-        c.execute('''UPDATE users SET username = ?, first_name = ? WHERE user_id = ?''',
-                  (username, first_name, user_id))
-    else:
-        c.execute('''INSERT INTO users (user_id, username, first_name, notifications, notification_flags, buy_threshold, wait_threshold, significant_move_threshold)
-                     VALUES (?, ?, ?, 1, ?, ?, ?, ?)''',
-                  (user_id, username, first_name, DEFAULT_NOTIFICATION_FLAGS, DEFAULT_BUY_THRESHOLD, DEFAULT_WAIT_THRESHOLD, DEFAULT_SIGNIFICANT_MOVE_THRESHOLD)) 
-    conn.commit()
-    conn.close()
+    with db_session() as conn:
+        c = conn.cursor()
+        c.execute('SELECT user_id FROM users WHERE user_id = ?', (user_id,))
+        if c.fetchone():
+            c.execute('''UPDATE users SET username = ?, first_name = ? WHERE user_id = ?''',
+                      (username, first_name, user_id))
+        else:
+            c.execute('''INSERT INTO users (user_id, username, first_name, notifications, notification_flags, buy_threshold, wait_threshold, significant_move_threshold)
+                         VALUES (?, ?, ?, 1, ?, ?, ?, ?)''',
+                      (user_id, username, first_name, DEFAULT_NOTIFICATION_FLAGS, DEFAULT_BUY_THRESHOLD, DEFAULT_WAIT_THRESHOLD, DEFAULT_SIGNIFICANT_MOVE_THRESHOLD))
 
 def get_user_settings(user_id):
-    conn = db_connect()
-    c = conn.cursor()
-    c.execute(
-        'SELECT notifications, notification_flags, buy_threshold, wait_threshold, '
-        'significant_move_threshold, invest_goal, risk_profile FROM users WHERE user_id = ?',
-        (user_id,),
-    )
-    result = c.fetchone()
-    conn.close()
+    with db_session() as conn:
+        c = conn.cursor()
+        c.execute(
+            'SELECT notifications, notification_flags, buy_threshold, wait_threshold, '
+            'significant_move_threshold, invest_goal, risk_profile FROM users WHERE user_id = ?',
+            (user_id,),
+        )
+        result = c.fetchone()
     if result:
         return {
             'notifications': result[0],
@@ -354,36 +348,33 @@ def get_user_settings(user_id):
 
 
 def save_user_goal_profile(user_id, invest_goal: str, risk_profile: str):
-    conn = db_connect()
-    c = conn.cursor()
-    c.execute(
-        'UPDATE users SET invest_goal = ?, risk_profile = ? WHERE user_id = ?',
-        (invest_goal, risk_profile, user_id),
-    )
-    conn.commit()
-    conn.close()
+    with db_session() as conn:
+        c = conn.cursor()
+        c.execute(
+            'UPDATE users SET invest_goal = ?, risk_profile = ? WHERE user_id = ?',
+            (invest_goal, risk_profile, user_id),
+        )
+        conn.commit()
 
 
 def get_users_goal_map():
-    conn = db_connect()
-    c = conn.cursor()
-    c.execute('SELECT user_id, invest_goal, risk_profile FROM users')
-    out = {row[0]: (row[1], row[2]) for row in c.fetchall()}
-    conn.close()
+    with db_session() as conn:
+        c = conn.cursor()
+        c.execute('SELECT user_id, invest_goal, risk_profile FROM users')
+        out = {row[0]: (row[1], row[2]) for row in c.fetchall()}
     return out
 
 
 def get_user_portfolio(user_id):
-    conn = db_connect()
-    c = conn.cursor()
-    c.execute('''SELECT gold_grams, silver_grams, copper_kg, cash_toman, cash_usd,
-                        crypto_btc, crypto_eth, crypto_trx, crypto_usdt,
-                        baseline_gold_price, baseline_silver_price, baseline_copper_price,
-                        baseline_usd_toman, baseline_total_toman, baseline_total_usd,
-                        portfolio_updated_at
-                 FROM users WHERE user_id = ?''', (user_id,))
-    result = c.fetchone()
-    conn.close()
+    with db_session() as conn:
+        c = conn.cursor()
+        c.execute('''SELECT gold_grams, silver_grams, copper_kg, cash_toman, cash_usd,
+                            crypto_btc, crypto_eth, crypto_trx, crypto_usdt,
+                            baseline_gold_price, baseline_silver_price, baseline_copper_price,
+                            baseline_usd_toman, baseline_total_toman, baseline_total_usd,
+                            portfolio_updated_at
+                     FROM users WHERE user_id = ?''', (user_id,))
+        result = c.fetchone()
     if not result or result[15] is None:
         return None
     return {
@@ -453,39 +444,37 @@ def save_user_portfolio(
     )
     silver_baseline = int(metals.silver_per_gram) if metals else None
     copper_baseline = int(metals.copper_per_kg) if metals else None
-    conn = db_connect()
-    c = conn.cursor()
-    c.execute('''UPDATE users SET
-                 gold_grams = ?, silver_grams = ?, copper_kg = ?,
-                 cash_toman = ?, cash_usd = ?,
-                 crypto_btc = ?, crypto_eth = ?, crypto_trx = ?, crypto_usdt = ?,
-                 baseline_gold_price = ?, baseline_silver_price = ?, baseline_copper_price = ?,
-                 baseline_usd_toman = ?,
-                 baseline_total_toman = ?, baseline_total_usd = ?,
-                 portfolio_updated_at = CURRENT_TIMESTAMP
-                 WHERE user_id = ?''',
-              (gold_grams, silver_grams, copper_kg, cash_toman, cash_usd,
-               crypto_btc, crypto_eth, crypto_trx, crypto_usdt,
-               tala_price, silver_baseline, copper_baseline, usd_toman,
-               int(total_toman), total_usd, user_id))
-    conn.commit()
-    conn.close()
+    with db_session() as conn:
+        c = conn.cursor()
+        c.execute('''UPDATE users SET
+                     gold_grams = ?, silver_grams = ?, copper_kg = ?,
+                     cash_toman = ?, cash_usd = ?,
+                     crypto_btc = ?, crypto_eth = ?, crypto_trx = ?, crypto_usdt = ?,
+                     baseline_gold_price = ?, baseline_silver_price = ?, baseline_copper_price = ?,
+                     baseline_usd_toman = ?,
+                     baseline_total_toman = ?, baseline_total_usd = ?,
+                     portfolio_updated_at = CURRENT_TIMESTAMP
+                     WHERE user_id = ?''',
+                  (gold_grams, silver_grams, copper_kg, cash_toman, cash_usd,
+                   crypto_btc, crypto_eth, crypto_trx, crypto_usdt,
+                   tala_price, silver_baseline, copper_baseline, usd_toman,
+                   int(total_toman), total_usd, user_id))
+        conn.commit()
     return int(total_toman), total_usd
 
 def get_users_with_portfolio_notifications():
-    conn = db_connect()
-    c = conn.cursor()
-    c.execute('''SELECT user_id, gold_grams, silver_grams, copper_kg, cash_toman, cash_usd,
-                        crypto_btc, crypto_eth, crypto_trx, crypto_usdt,
-                        baseline_total_toman, baseline_total_usd, notification_flags
-                 FROM users
-                 WHERE notifications = 1
-                 AND portfolio_updated_at IS NOT NULL
-                 AND (gold_grams > 0 OR silver_grams > 0 OR copper_kg > 0
-                      OR cash_toman > 0 OR cash_usd > 0
-                      OR crypto_btc > 0 OR crypto_eth > 0 OR crypto_trx > 0 OR crypto_usdt > 0)''')
-    results = c.fetchall()
-    conn.close()
+    with db_session() as conn:
+        c = conn.cursor()
+        c.execute('''SELECT user_id, gold_grams, silver_grams, copper_kg, cash_toman, cash_usd,
+                            crypto_btc, crypto_eth, crypto_trx, crypto_usdt,
+                            baseline_total_toman, baseline_total_usd, notification_flags
+                     FROM users
+                     WHERE notifications = 1
+                     AND portfolio_updated_at IS NOT NULL
+                     AND (gold_grams > 0 OR silver_grams > 0 OR copper_kg > 0
+                          OR cash_toman > 0 OR cash_usd > 0
+                          OR crypto_btc > 0 OR crypto_eth > 0 OR crypto_trx > 0 OR crypto_usdt > 0)''')
+        results = c.fetchall()
     return results
 
 def recent_market_prices():
@@ -529,20 +518,18 @@ def fetch_current_prices():
     except Exception:
         logger.exception("Live price fetch failed")
 
-    conn = db_connect()
-    c = conn.cursor()
-    c.execute(
-        """SELECT tala_price, ounce_price, usd_price FROM price_history
-           WHERE tala_price IS NOT NULL AND usd_price IS NOT NULL AND ounce_price IS NOT NULL
-             AND timestamp >= datetime('now', ?)
-           ORDER BY timestamp DESC LIMIT 40""",
-        (f"-{DB_PRICE_FALLBACK_MAX_AGE_HOURS} hours",),
-    )
-    for tala, ounce, usd in c.fetchall():
-        if is_plausible_market_prices(tala, usd, ounce):
-            conn.close()
-            return tala, ounce, usd, True
-    conn.close()
+    with db_session() as conn:
+        c = conn.cursor()
+        c.execute(
+            """SELECT tala_price, ounce_price, usd_price FROM price_history
+               WHERE tala_price IS NOT NULL AND usd_price IS NOT NULL AND ounce_price IS NOT NULL
+                 AND timestamp >= datetime('now', ?)
+               ORDER BY timestamp DESC LIMIT 40""",
+            (f"-{DB_PRICE_FALLBACK_MAX_AGE_HOURS} hours",),
+        )
+        for tala, ounce, usd in c.fetchall():
+            if is_plausible_market_prices(tala, usd, ounce):
+                return tala, ounce, usd, True
     raise RuntimeError("No plausible price data available")
 
 def _crypto_holdings_value(portfolio, crypto_prices):
@@ -684,20 +671,19 @@ def _portfolio_view_message(portfolio, tala_price, usd_toman, crypto_prices, met
     )
 
 def update_user_settings(user_id, notifications=None, notification_flags=None, buy_threshold=None, wait_threshold=None, significant_move_threshold=None): 
-    conn = db_connect()
-    c = conn.cursor()
-    if notifications is not None:
-        c.execute('UPDATE users SET notifications = ? WHERE user_id = ?', (notifications, user_id))
-    if notification_flags is not None:
-        c.execute('UPDATE users SET notification_flags = ? WHERE user_id = ?', (notification_flags, user_id))
-    if buy_threshold is not None:
-        c.execute('UPDATE users SET buy_threshold = ? WHERE user_id = ?', (buy_threshold, user_id))
-    if wait_threshold is not None:
-        c.execute('UPDATE users SET wait_threshold = ? WHERE user_id = ?', (wait_threshold, user_id))
-    if significant_move_threshold is not None: 
-        c.execute('UPDATE users SET significant_move_threshold = ? WHERE user_id = ?', (significant_move_threshold, user_id))
-    conn.commit()
-    conn.close()
+    with db_session() as conn:
+        c = conn.cursor()
+        if notifications is not None:
+            c.execute('UPDATE users SET notifications = ? WHERE user_id = ?', (notifications, user_id))
+        if notification_flags is not None:
+            c.execute('UPDATE users SET notification_flags = ? WHERE user_id = ?', (notification_flags, user_id))
+        if buy_threshold is not None:
+            c.execute('UPDATE users SET buy_threshold = ? WHERE user_id = ?', (buy_threshold, user_id))
+        if wait_threshold is not None:
+            c.execute('UPDATE users SET wait_threshold = ? WHERE user_id = ?', (wait_threshold, user_id))
+        if significant_move_threshold is not None: 
+            c.execute('UPDATE users SET significant_move_threshold = ? WHERE user_id = ?', (significant_move_threshold, user_id))
+        conn.commit()
 
 def save_price_history(tala, usd_raw_toman, ounce_raw_usd, fair, diff):
     """Save a bot price snapshot, skipping a duplicate of the last few minutes."""
@@ -712,44 +698,42 @@ def save_price_history(tala, usd_raw_toman, ounce_raw_usd, fair, diff):
 
 
 def get_crypto_price_history(symbol: str, start_time: str, end_time: str):
-    conn = db_connect()
-    c = conn.cursor()
-    c.execute(
-        '''SELECT timestamp, toman_price, usd_price, change_24h_pct, source
-           FROM crypto_price_history
-           WHERE symbol = ? AND toman_price IS NOT NULL AND timestamp BETWEEN ? AND ?
-           ORDER BY timestamp ASC''',
-        (symbol, to_db_timestamp(start_time), to_db_timestamp(end_time)),
-    )
-    results = c.fetchall()
-    conn.close()
+    with db_session() as conn:
+        c = conn.cursor()
+        c.execute(
+            '''SELECT timestamp, toman_price, usd_price, change_24h_pct, source
+               FROM crypto_price_history
+               WHERE symbol = ? AND toman_price IS NOT NULL AND timestamp BETWEEN ? AND ?
+               ORDER BY timestamp ASC''',
+            (symbol, to_db_timestamp(start_time), to_db_timestamp(end_time)),
+        )
+        results = c.fetchall()
     return results
 
 
 def get_latest_crypto_prices(max_age_hours: float = CRYPTO_DB_FALLBACK_MAX_AGE_HOURS) -> dict:
     """Latest stored Toman price per symbol, if recent enough."""
-    conn = db_connect()
-    c = conn.cursor()
-    result = {}
-    for symbol in STAGE1_SYMBOLS:
-        c.execute(
-            '''SELECT usd_price, toman_price, change_24h_pct, source, timestamp
-               FROM crypto_price_history
-               WHERE symbol = ? AND toman_price IS NOT NULL
-                 AND timestamp >= datetime('now', ?)
-               ORDER BY timestamp DESC LIMIT 1''',
-            (symbol, f"-{float(max_age_hours)} hours"),
-        )
-        row = c.fetchone()
-        if row:
-            result[symbol] = {
-                "usd": row[0],
-                "toman": row[1],
-                "change_24h_pct": row[2],
-                "source": row[3],
-                "timestamp": row[4],
-            }
-    conn.close()
+    with db_session() as conn:
+        c = conn.cursor()
+        result = {}
+        for symbol in STAGE1_SYMBOLS:
+            c.execute(
+                '''SELECT usd_price, toman_price, change_24h_pct, source, timestamp
+                   FROM crypto_price_history
+                   WHERE symbol = ? AND toman_price IS NOT NULL
+                     AND timestamp >= datetime('now', ?)
+                   ORDER BY timestamp DESC LIMIT 1''',
+                (symbol, f"-{float(max_age_hours)} hours"),
+            )
+            row = c.fetchone()
+            if row:
+                result[symbol] = {
+                    "usd": row[0],
+                    "toman": row[1],
+                    "change_24h_pct": row[2],
+                    "source": row[3],
+                    "timestamp": row[4],
+                }
     return result
 
 
@@ -801,52 +785,49 @@ def rows_to_csv(header, rows) -> str:
 
 
 def export_crypto_price_history_to_csv(days=7):
-    conn = db_connect()
-    c = conn.cursor()
-    c.execute(
-        '''SELECT timestamp, symbol, usd_price, toman_price, change_24h_pct, source
-           FROM crypto_price_history
-           WHERE timestamp >= datetime('now', '-' || ? || ' days')
-           ORDER BY timestamp DESC''',
-        (days,),
-    )
-    rows = c.fetchall()
-    conn.close()
+    with db_session() as conn:
+        c = conn.cursor()
+        c.execute(
+            '''SELECT timestamp, symbol, usd_price, toman_price, change_24h_pct, source
+               FROM crypto_price_history
+               WHERE timestamp >= datetime('now', '-' || ? || ' days')
+               ORDER BY timestamp DESC''',
+            (days,),
+        )
+        rows = c.fetchall()
     return rows_to_csv(
         ("timestamp", "symbol", "usd_price", "toman_price", "change_24h_pct", "source"), rows
     )
 
 def get_price_history(limit=24):
     """Fetch price history - Updated to include raw USD and Ounce"""
-    conn = db_connect()
-    c = conn.cursor()
-    c.execute('''SELECT timestamp, tala_price, usd_price, ounce_price, fair_price, difference
-                 FROM price_history ORDER BY timestamp DESC LIMIT ?''', (limit,))
-    results = c.fetchall()
-    conn.close()
+    with db_session() as conn:
+        c = conn.cursor()
+        c.execute('''SELECT timestamp, tala_price, usd_price, ounce_price, fair_price, difference
+                     FROM price_history ORDER BY timestamp DESC LIMIT ?''', (limit,))
+        results = c.fetchall()
     return results[::-1]
 
 def get_difference_series_for_analysis(hours=TREND_HOURS, fallback_limit=30):
     """Recent price gaps (market − fair) for indicator math; any source (bot or crawler)."""
-    conn = db_connect()
-    c = conn.cursor()
-    c.execute(
-        '''SELECT difference FROM price_history
-           WHERE difference IS NOT NULL
-           AND timestamp >= datetime('now', '-{} hours')
-           ORDER BY timestamp ASC'''.format(hours)
-    )
-    diffs = [float(row[0]) for row in c.fetchall()]
-    if len(diffs) < 3:
+    with db_session() as conn:
+        c = conn.cursor()
         c.execute(
             '''SELECT difference FROM price_history
                WHERE difference IS NOT NULL
-               ORDER BY timestamp DESC LIMIT ?''',
-            (fallback_limit,),
+               AND timestamp >= datetime('now', '-{} hours')
+               ORDER BY timestamp ASC'''.format(hours)
         )
-        recent = [float(row[0]) for row in c.fetchall()]
-        diffs = list(reversed(recent))
-    conn.close()
+        diffs = [float(row[0]) for row in c.fetchall()]
+        if len(diffs) < 3:
+            c.execute(
+                '''SELECT difference FROM price_history
+                   WHERE difference IS NOT NULL
+                   ORDER BY timestamp DESC LIMIT ?''',
+                (fallback_limit,),
+            )
+            recent = [float(row[0]) for row in c.fetchall()]
+            diffs = list(reversed(recent))
     return diffs
 
 
@@ -883,23 +864,21 @@ def get_price_history_by_timeframe(start_time, end_time):
     end_str = to_db_timestamp(end_time)
 
     logger.info(f"get_price_history_by_timeframe: Querying DB for range (converted) {start_str} to {end_str}")
-    conn = db_connect()
-    c = conn.cursor()
-    c.execute('''SELECT timestamp, tala_price, fair_price, difference
-                 FROM price_history
-                 WHERE timestamp BETWEEN ? AND ?
-                 ORDER BY timestamp ASC''', (start_str, end_str))
-    results = c.fetchall()
-    conn.close()
+    with db_session() as conn:
+        c = conn.cursor()
+        c.execute('''SELECT timestamp, tala_price, fair_price, difference
+                     FROM price_history
+                     WHERE timestamp BETWEEN ? AND ?
+                     ORDER BY timestamp ASC''', (start_str, end_str))
+        results = c.fetchall()
     logger.info(f"get_price_history_by_timeframe: Retrieved {len(results)} rows from DB for range {start_str} to {end_str}")
     return results
 
 def get_all_users_with_notifications():
-    conn = db_connect()
-    c = conn.cursor()
-    c.execute('SELECT user_id, notification_flags, buy_threshold, wait_threshold, significant_move_threshold FROM users WHERE notifications = 1')
-    results = c.fetchall()
-    conn.close()
+    with db_session() as conn:
+        c = conn.cursor()
+        c.execute('SELECT user_id, notification_flags, buy_threshold, wait_threshold, significant_move_threshold FROM users WHERE notifications = 1')
+        results = c.fetchall()
     return results
 
 
@@ -938,39 +917,36 @@ async def broadcast_text_to_users(
     return success, failed
 
 def get_user_count():
-    conn = db_connect()
-    c = conn.cursor()
-    c.execute('SELECT COUNT(*) FROM users')
-    count = c.fetchone()[0]
-    conn.close()
+    with db_session() as conn:
+        c = conn.cursor()
+        c.execute('SELECT COUNT(*) FROM users')
+        count = c.fetchone()[0]
     return count
 
 def get_recent_users(days=7):
     """Get users who joined in the last N days"""
-    conn = db_connect()
-    c = conn.cursor()
-    c.execute('''SELECT COUNT(*) FROM users
-                 WHERE created_at >= datetime('now', '-' || ? || ' days')''', (days,))
-    count = c.fetchone()[0]
-    conn.close()
+    with db_session() as conn:
+        c = conn.cursor()
+        c.execute('''SELECT COUNT(*) FROM users
+                     WHERE created_at >= datetime('now', '-' || ? || ' days')''', (days,))
+        count = c.fetchone()[0]
     return count
 
 def get_price_stats():
     """Get price statistics"""
-    conn = db_connect()
-    c = conn.cursor()
-    c.execute('''SELECT tala_price, fair_price, difference, timestamp, source
-                 FROM price_history ORDER BY timestamp DESC LIMIT 1''')
-    latest = c.fetchone()
-    c.execute('''SELECT AVG(tala_price), AVG(fair_price), AVG(difference)
-                 FROM price_history
-                 WHERE timestamp >= datetime('now', '-1 day')''')
-    avg_24h = c.fetchone()
-    c.execute('''SELECT MIN(tala_price), MAX(tala_price)
-                 FROM price_history
-                 WHERE timestamp >= datetime('now', '-1 day')''')
-    minmax_24h = c.fetchone()
-    conn.close()
+    with db_session() as conn:
+        c = conn.cursor()
+        c.execute('''SELECT tala_price, fair_price, difference, timestamp, source
+                     FROM price_history ORDER BY timestamp DESC LIMIT 1''')
+        latest = c.fetchone()
+        c.execute('''SELECT AVG(tala_price), AVG(fair_price), AVG(difference)
+                     FROM price_history
+                     WHERE timestamp >= datetime('now', '-1 day')''')
+        avg_24h = c.fetchone()
+        c.execute('''SELECT MIN(tala_price), MAX(tala_price)
+                     FROM price_history
+                     WHERE timestamp >= datetime('now', '-1 day')''')
+        minmax_24h = c.fetchone()
     return {
         'latest': latest,
         'avg_24h': avg_24h,
@@ -979,12 +955,11 @@ def get_price_stats():
 
 def export_users_to_csv():
     """Export users to CSV format"""
-    conn = db_connect()
-    c = conn.cursor()
-    c.execute('''SELECT user_id, username, first_name, notifications,
-                 buy_threshold, wait_threshold, created_at FROM users''')
-    users = c.fetchall()
-    conn.close()
+    with db_session() as conn:
+        c = conn.cursor()
+        c.execute('''SELECT user_id, username, first_name, notifications,
+                     buy_threshold, wait_threshold, created_at FROM users''')
+        users = c.fetchall()
     return rows_to_csv(
         ("user_id", "username", "first_name", "notifications", "buy_threshold", "wait_threshold", "created_at"),
         users,
@@ -992,14 +967,13 @@ def export_users_to_csv():
 
 def export_price_history_to_csv(days=7):
     """Export price history to CSV format"""
-    conn = db_connect()
-    c = conn.cursor()
-    c.execute('''SELECT timestamp, tala_price, usd_price, ounce_price, fair_price, difference, source
-                 FROM price_history
-                 WHERE timestamp >= datetime('now', '-' || ? || ' days')
-                 ORDER BY timestamp DESC''', (days,))
-    prices = c.fetchall()
-    conn.close()
+    with db_session() as conn:
+        c = conn.cursor()
+        c.execute('''SELECT timestamp, tala_price, usd_price, ounce_price, fair_price, difference, source
+                     FROM price_history
+                     WHERE timestamp >= datetime('now', '-' || ? || ' days')
+                     ORDER BY timestamp DESC''', (days,))
+        prices = c.fetchall()
     return rows_to_csv(
         ("timestamp", "tala_price", "usd_price", "ounce_price", "fair_price", "difference", "source"), prices
     )
@@ -1019,23 +993,6 @@ def md(text) -> str:
     if text is None:
         return ""
     return escape_markdown(str(text), version=1)
-
-def fetch_latest_post(url: str, max_attempts: int = 10) -> str:
-    """Fetch latest post with content, checking multiple posts if needed"""
-    headers = {"User-Agent": "Mozilla/5.0"}
-    r = requests.get(url, headers=headers, timeout=REQUEST_TIMEOUT)
-    r.raise_for_status()
-    soup = BeautifulSoup(r.text, "html.parser")
-    msgs = soup.select("div.tgme_widget_message_text")
-    if not msgs:
-        raise RuntimeError("No messages found")
-
-    for i in range(min(max_attempts, len(msgs))):
-        msg_text = msgs[-(i+1)].get_text("\n", strip=True)
-        if msg_text and len(msg_text) > 20:
-            return msg_text
-
-    return msgs[-1].get_text("\n", strip=True)
 
 class StalePriceError(RuntimeError):
     """Live prices are required but only older data is available."""
@@ -1105,12 +1062,11 @@ def generate_price_chart():
 
 def generate_usd_price_chart():
     """Generate USD price chart (in Toman) with Persian labels."""
-    conn = db_connect()
-    c = conn.cursor()
-    c.execute('''SELECT timestamp, usd_price
-                 FROM price_history ORDER BY timestamp DESC LIMIT 24''')
-    results = c.fetchall()
-    conn.close()
+    with db_session() as conn:
+        c = conn.cursor()
+        c.execute('''SELECT timestamp, usd_price
+                     FROM price_history ORDER BY timestamp DESC LIMIT 24''')
+        results = c.fetchall()
 
     if len(results) < 2:
         return None
@@ -1130,12 +1086,11 @@ def generate_usd_price_chart():
 
 def generate_ounce_price_chart():
     """Generate Ounce price chart (in USD) with Persian labels."""
-    conn = db_connect()
-    c = conn.cursor()
-    c.execute('''SELECT timestamp, ounce_price
-                 FROM price_history ORDER BY timestamp DESC LIMIT 24''')
-    results = c.fetchall()
-    conn.close()
+    with db_session() as conn:
+        c = conn.cursor()
+        c.execute('''SELECT timestamp, ounce_price
+                     FROM price_history ORDER BY timestamp DESC LIMIT 24''')
+        results = c.fetchall()
 
     if len(results) < 2:
         return None
@@ -1180,14 +1135,13 @@ def generate_price_chart_by_timeframe(start_time, end_time):
 def generate_usd_price_chart_by_timeframe(start_time, end_time):
     """Generate USD price chart for a specific time range."""
     logger.info(f"generate_usd_price_chart_by_timeframe: Querying DB for range {start_time} to {end_time}")
-    conn = db_connect()
-    c = conn.cursor()
-    c.execute('''SELECT timestamp, usd_price
-                 FROM price_history
-                 WHERE timestamp BETWEEN ? AND ?
-                 ORDER BY timestamp ASC''', (to_db_timestamp(start_time), to_db_timestamp(end_time)))
-    results = c.fetchall()
-    conn.close()
+    with db_session() as conn:
+        c = conn.cursor()
+        c.execute('''SELECT timestamp, usd_price
+                     FROM price_history
+                     WHERE timestamp BETWEEN ? AND ?
+                     ORDER BY timestamp ASC''', (to_db_timestamp(start_time), to_db_timestamp(end_time)))
+        results = c.fetchall()
     logger.info(f"generate_usd_price_chart_by_timeframe: Got {len(results)} data points from DB query.")
     if len(results) < 2:
         logger.warning(f"generate_usd_price_chart_by_timeframe: Insufficient data ({len(results)} points) for range {start_time} to {end_time}")
@@ -1209,14 +1163,13 @@ def generate_usd_price_chart_by_timeframe(start_time, end_time):
 def generate_ounce_price_chart_by_timeframe(start_time, end_time):
     """Generate Ounce price chart for a specific time range."""
     logger.info(f"generate_ounce_price_chart_by_timeframe: Querying DB for range {start_time} to {end_time}")
-    conn = db_connect()
-    c = conn.cursor()
-    c.execute('''SELECT timestamp, ounce_price
-                 FROM price_history
-                 WHERE timestamp BETWEEN ? AND ?
-                 ORDER BY timestamp ASC''', (to_db_timestamp(start_time), to_db_timestamp(end_time)))
-    results = c.fetchall()
-    conn.close()
+    with db_session() as conn:
+        c = conn.cursor()
+        c.execute('''SELECT timestamp, ounce_price
+                     FROM price_history
+                     WHERE timestamp BETWEEN ? AND ?
+                     ORDER BY timestamp ASC''', (to_db_timestamp(start_time), to_db_timestamp(end_time)))
+        results = c.fetchall()
     logger.info(f"generate_ounce_price_chart_by_timeframe: Got {len(results)} data points from DB query.")
     if len(results) < 2:
         logger.warning(f"generate_ounce_price_chart_by_timeframe: Insufficient data ({len(results)} points) for range {start_time} to {end_time}")
@@ -1240,16 +1193,15 @@ async def send_daily_summary(context: ContextTypes.DEFAULT_TYPE):
         logger.info("Starting daily summary process.")
         summary_day = datetime.now(TEHRAN_TZ).date() - timedelta(days=1)
         start_of_period, end_of_period = tehran_day_window(summary_day)
-        conn = db_connect()
-        c = conn.cursor()
-        c.execute('''
-            SELECT tala_price, timestamp
-            FROM price_history
-            WHERE timestamp >= ? AND timestamp <= ?
-            ORDER BY timestamp ASC
-        ''', (start_of_period, end_of_period))
-        period_data = c.fetchall()
-        conn.close()
+        with db_session() as conn:
+            c = conn.cursor()
+            c.execute('''
+                SELECT tala_price, timestamp
+                FROM price_history
+                WHERE timestamp >= ? AND timestamp <= ?
+                ORDER BY timestamp ASC
+            ''', (start_of_period, end_of_period))
+            period_data = c.fetchall()
 
         if not period_data:
             logger.info(f"No price data found for summary period {start_of_period} to {end_of_period}. Skipping summary.")
@@ -1269,33 +1221,31 @@ async def send_daily_summary(context: ContextTypes.DEFAULT_TYPE):
         avg_price = sum(prices) / len(prices)
         total_change = close_price - open_price
         change_percentage = (total_change / open_price) * 100 if open_price != 0 else 0
-        conn = db_connect()
-        c = conn.cursor()
-        c.execute('''
-            SELECT fair_price, timestamp
-            FROM price_history
-            WHERE timestamp >= ? AND timestamp <= ?
-            ORDER BY timestamp DESC
-            LIMIT 1
-        ''', (start_of_period, end_of_period))
-        last_fair_result = c.fetchone()
-        conn.close()
+        with db_session() as conn:
+            c = conn.cursor()
+            c.execute('''
+                SELECT fair_price, timestamp
+                FROM price_history
+                WHERE timestamp >= ? AND timestamp <= ?
+                ORDER BY timestamp DESC
+                LIMIT 1
+            ''', (start_of_period, end_of_period))
+            last_fair_result = c.fetchone()
 
         last_fair_price = None
         if last_fair_result:
              last_fair_price = last_fair_result[0]
         else:
-            conn = db_connect()
-            c = conn.cursor()
-            c.execute('''
-                SELECT fair_price, timestamp
-                FROM price_history
-                WHERE timestamp < ?
-                ORDER BY timestamp DESC
-                LIMIT 1
-            ''', (start_of_period,))
-            last_fair_before_period = c.fetchone()
-            conn.close()
+            with db_session() as conn:
+                c = conn.cursor()
+                c.execute('''
+                    SELECT fair_price, timestamp
+                    FROM price_history
+                    WHERE timestamp < ?
+                    ORDER BY timestamp DESC
+                    LIMIT 1
+                ''', (start_of_period,))
+                last_fair_before_period = c.fetchone()
             if last_fair_before_period:
                 last_fair_price = last_fair_before_period[0]
 
@@ -1332,15 +1282,14 @@ async def send_daily_summary(context: ContextTypes.DEFAULT_TYPE):
 
 def generate_user_growth_chart(days=30):
     """Generate user growth chart with Persian labels."""
-    conn = db_connect()
-    c = conn.cursor()
-    c.execute('''SELECT DATE(created_at) as date, COUNT(*) as count
-                 FROM users
-                 WHERE created_at >= datetime('now', '-' || ? || ' days')
-                 GROUP BY DATE(created_at)
-                 ORDER BY date''', (days,))
-    data = c.fetchall()
-    conn.close()
+    with db_session() as conn:
+        c = conn.cursor()
+        c.execute('''SELECT DATE(created_at) as date, COUNT(*) as count
+                     FROM users
+                     WHERE created_at >= datetime('now', '-' || ? || ' days')
+                     GROUP BY DATE(created_at)
+                     ORDER BY date''', (days,))
+        data = c.fetchall()
 
     if len(data) < 2:
         return None
@@ -1673,13 +1622,12 @@ async def show_menu(context: ContextTypes.DEFAULT_TYPE, chat_id: int, menu_id: s
         )
     elif menu_id == NAV_ADMIN_DB:
         db_size = get_db_size()
-        conn = db_connect()
-        c = conn.cursor()
-        c.execute('SELECT COUNT(*) FROM price_history')
-        total_records = c.fetchone()[0]
-        c.execute('''SELECT COUNT(*) FROM price_history WHERE timestamp < datetime('now', '-30 days')''')
-        old_records = c.fetchone()[0]
-        conn.close()
+        with db_session() as conn:
+            c = conn.cursor()
+            c.execute('SELECT COUNT(*) FROM price_history')
+            total_records = c.fetchone()[0]
+            c.execute('''SELECT COUNT(*) FROM price_history WHERE timestamp < datetime('now', '-30 days')''')
+            old_records = c.fetchone()[0]
         response = (
             "💾 **مدیریت دیتابیس**\n"
             f"📊 حجم فایل: {db_size:.2f} MB\n"
@@ -1866,11 +1814,11 @@ def settings_menu_keyboard(notifications_on, notification_flags):
     keyboard = [
         # Shows the action: red "turn off" while on, green "turn on" while off.
         [btn(notif_text, "toggle_notif", STYLE_DANGER if notifications_on else STYLE_SUCCESS)],
-        [btn(f"{buy_on} اعلان خرید", "toggle_notif_buy", flag_style(NOTIF_BUY)),
-         btn(f"{sell_on} اعلان فروش", "toggle_notif_sell", flag_style(NOTIF_SELL))],
-        [btn(f"{move_on} حرکت قیمت", "toggle_notif_move", flag_style(NOTIF_SIGNIFICANT_MOVE))],
-        [btn(f"{summ_on} خلاصه روزانه بازار", "toggle_notif_summary", flag_style(NOTIF_SUMMARY))],
-        [btn(f"{port_on} گزارش روزانه دارایی", "toggle_notif_portfolio", flag_style(NOTIF_PORTFOLIO))],
+        [btn(f"{buy_on} {msg.BTN_NOTIF_BUY}", "toggle_notif_buy", flag_style(NOTIF_BUY)),
+         btn(f"{sell_on} {msg.BTN_NOTIF_SELL}", "toggle_notif_sell", flag_style(NOTIF_SELL))],
+        [btn(f"{move_on} {msg.BTN_NOTIF_MOVE}", "toggle_notif_move", flag_style(NOTIF_SIGNIFICANT_MOVE))],
+        [btn(f"{summ_on} {msg.BTN_NOTIF_SUMMARY}", "toggle_notif_summary", flag_style(NOTIF_SUMMARY))],
+        [btn(f"{port_on} {msg.BTN_NOTIF_PORTFOLIO}", "toggle_notif_portfolio", flag_style(NOTIF_PORTFOLIO))],
         [btn(msg.BTN_SET_THRESHOLDS, "set_thresholds", STYLE_PRIMARY)],
         back_row(NAV_MAIN),
     ]
@@ -3264,17 +3212,17 @@ def admin_ml_keyboard():
 
 def admin_ml_clear_confirm_keyboard():
     return InlineKeyboardMarkup([
-        [btn("✅ بله، پاک کن", "ml_clear_confirm", STYLE_DANGER)],
-        [InlineKeyboardButton("❌ انصراف", callback_data="admin_ml")],
+        [btn(msg.BTN_CONFIRM_CLEAR, "ml_clear_confirm", STYLE_DANGER)],
+        [btn(msg.BTN_ABORT, "admin_ml")],
         back_row(NAV_ADMIN_ML),
     ])
 
 def admin_charts_keyboard():
     """Admin charts menu keyboard"""
     keyboard = [
-        [InlineKeyboardButton("📈 نمودار قیمت (24 ساعت)", callback_data="chart_price_24h")],
-        [InlineKeyboardButton("📊 نمودار اختلاف (7 روز)", callback_data="chart_diff_7d")],
-        [InlineKeyboardButton("👥 نمودار رشد کاربران (30 روز)", callback_data="chart_users_30d")],
+        [btn(msg.BTN_ADMIN_CHART_PRICE, "chart_price_24h")],
+        [btn(msg.BTN_ADMIN_CHART_DIFF, "chart_diff_7d")],
+        [btn(msg.BTN_ADMIN_CHART_USERS, "chart_users_30d")],
         back_row(NAV_ADMIN),
     ]
     return InlineKeyboardMarkup(keyboard)
@@ -3289,26 +3237,26 @@ def admin_db_keyboard(*, show_outlier_delete: bool = False):
             [btn(msg.BTN_DB_OUTLIERS_DELETE, "db_outliers_confirm", STYLE_DANGER)]
         )
     keyboard.extend([
-        [btn("🗑 فشرده‌سازی تاریخچه قدیمی", "db_clean_old", STYLE_DANGER)],
-        [InlineKeyboardButton("📊 اطلاعات دیتابیس", callback_data="db_info")],
+        [btn(msg.BTN_DB_COMPACT, "db_clean_old", STYLE_DANGER)],
+        [btn(msg.BTN_DB_INFO, "db_info")],
         back_row(NAV_ADMIN),
     ])
     return InlineKeyboardMarkup(keyboard)
 
 def admin_db_clean_confirm_keyboard():
     return InlineKeyboardMarkup([
-        [btn("✅ بله، فشرده کن", "db_clean_old_confirm", STYLE_DANGER)],
-        [InlineKeyboardButton("❌ انصراف", callback_data="admin_db")],
+        [btn(msg.BTN_CONFIRM_COMPACT, "db_clean_old_confirm", STYLE_DANGER)],
+        [btn(msg.BTN_ABORT, "admin_db")],
     ])
 
 def admin_export_keyboard():
     """Admin export data keyboard"""
     keyboard = [
-        [InlineKeyboardButton("👥 خروجی کاربران (CSV)", callback_data="export_users")],
-        [InlineKeyboardButton("💰 خروجی قیمت‌ها 7 روز", callback_data="export_prices_7")],
-        [InlineKeyboardButton("💰 خروجی قیمت‌ها 30 روز", callback_data="export_prices_30")],
-        [InlineKeyboardButton("🪙 خروجی ارز دیجیتال 7 روز", callback_data="export_crypto_7")],
-        [InlineKeyboardButton("🪙 خروجی ارز دیجیتال 30 روز", callback_data="export_crypto_30")],
+        [btn(msg.BTN_EXPORT_USERS, "export_users")],
+        [btn(msg.BTN_EXPORT_PRICES_7, "export_prices_7")],
+        [btn(msg.BTN_EXPORT_PRICES_30, "export_prices_30")],
+        [btn(msg.BTN_EXPORT_CRYPTO_7, "export_crypto_7")],
+        [btn(msg.BTN_EXPORT_CRYPTO_30, "export_crypto_30")],
         back_row(NAV_ADMIN),
     ]
     return InlineKeyboardMarkup(keyboard)
@@ -3316,8 +3264,8 @@ def admin_export_keyboard():
 def admin_broadcast_menu_keyboard():
     """Admin broadcast menu keyboard"""
     keyboard = [
-        [btn("📢 ارسال همگانی", "admin_broadcast_general", STYLE_PRIMARY)],
-        [btn("🎯 ارسال هدفمند", "admin_broadcast_targeted", STYLE_PRIMARY)],
+        [btn(msg.BTN_BROADCAST_GENERAL, "admin_broadcast_general", STYLE_PRIMARY)],
+        [btn(msg.BTN_BROADCAST_TARGETED, "admin_broadcast_targeted", STYLE_PRIMARY)],
         back_row(NAV_ADMIN),
     ]
     return InlineKeyboardMarkup(keyboard)
@@ -3387,10 +3335,9 @@ async def admin_health_check(update: Update, context: ContextTypes.DEFAULT_TYPE,
 
     health_status = []
     try:
-        conn = db_connect()
-        c = conn.cursor()
-        c.execute('SELECT 1')
-        conn.close()
+        with db_session() as conn:
+            c = conn.cursor()
+            c.execute('SELECT 1')
         health_status.append("✅ دیتابیس: قابل دسترسی")
     except Exception as e:
         health_status.append(f"❌ دیتابیس: خطا - {md(e)}")
@@ -3509,13 +3456,12 @@ async def admin_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     user_msg = "Command: /stats"
     user_count = get_user_count()
-    conn = db_connect()
-    c = conn.cursor()
-    c.execute('SELECT COUNT(*) FROM users WHERE notifications = 1')
-    notif_count = c.fetchone()[0]
-    c.execute('SELECT COUNT(*) FROM price_history')
-    history_count = c.fetchone()[0]
-    conn.close()
+    with db_session() as conn:
+        c = conn.cursor()
+        c.execute('SELECT COUNT(*) FROM users WHERE notifications = 1')
+        notif_count = c.fetchone()[0]
+        c.execute('SELECT COUNT(*) FROM price_history')
+        history_count = c.fetchone()[0]
 
     response = (
         "📊 **آمار کلی ربات**\n"
@@ -3642,13 +3588,12 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
     elif query.data == "admin_stats":
         user_count = get_user_count()
         recent_users = get_recent_users(7)
-        conn = db_connect()
-        c = conn.cursor()
-        c.execute('SELECT COUNT(*) FROM users WHERE notifications = 1')
-        notif_count = c.fetchone()[0]
-        c.execute('SELECT COUNT(*) FROM price_history')
-        history_count = c.fetchone()[0]
-        conn.close()
+        with db_session() as conn:
+            c = conn.cursor()
+            c.execute('SELECT COUNT(*) FROM users WHERE notifications = 1')
+            notif_count = c.fetchone()[0]
+            c.execute('SELECT COUNT(*) FROM price_history')
+            history_count = c.fetchone()[0]
         db_size = get_db_size()
 
         response = (
@@ -3665,13 +3610,12 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
         user_count = get_user_count()
         recent_7d = get_recent_users(7)
         recent_30d = get_recent_users(30)
-        conn = db_connect()
-        c = conn.cursor()
-        c.execute('SELECT COUNT(*) FROM users WHERE notifications = 1')
-        notif_on = c.fetchone()[0]
-        c.execute('SELECT COUNT(*) FROM users WHERE notifications = 0')
-        notif_off = c.fetchone()[0]
-        conn.close()
+        with db_session() as conn:
+            c = conn.cursor()
+            c.execute('SELECT COUNT(*) FROM users WHERE notifications = 1')
+            notif_on = c.fetchone()[0]
+            c.execute('SELECT COUNT(*) FROM users WHERE notifications = 0')
+            notif_off = c.fetchone()[0]
 
         response = (
             "👥 **آمار کاربران**\n"
@@ -3845,15 +3789,14 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
         )
     elif query.data == "db_info":
         db_size = get_db_size()
-        conn = db_connect()
-        c = conn.cursor()
-        c.execute('SELECT COUNT(*) FROM users')
-        user_count = c.fetchone()[0]
-        c.execute('SELECT COUNT(*) FROM price_history')
-        price_count = c.fetchone()[0]
-        c.execute('SELECT MIN(timestamp), MAX(timestamp) FROM price_history')
-        date_range = c.fetchone()
-        conn.close()
+        with db_session() as conn:
+            c = conn.cursor()
+            c.execute('SELECT COUNT(*) FROM users')
+            user_count = c.fetchone()[0]
+            c.execute('SELECT COUNT(*) FROM price_history')
+            price_count = c.fetchone()[0]
+            c.execute('SELECT MIN(timestamp), MAX(timestamp) FROM price_history')
+            date_range = c.fetchone()
 
         response = (
             "📊 **اطلاعات دیتابیس**\n"
@@ -3963,8 +3906,8 @@ async def admin_broadcast_preview(update: Update, context: ContextTypes.DEFAULT_
         f"{preview}\n\n{msg.ADMIN_BROADCAST_CONFIRM}",
         reply_markup=InlineKeyboardMarkup(
             [
-                [btn("✅ ارسال", "broadcast_confirm", STYLE_SUCCESS)],
-                [btn("❌ لغو", "broadcast_cancel", STYLE_DANGER)],
+                [btn(msg.BTN_BROADCAST_SEND, "broadcast_confirm", STYLE_SUCCESS)],
+                [btn(msg.BTN_BROADCAST_CANCEL, "broadcast_cancel", STYLE_DANGER)],
             ]
         ),
     )

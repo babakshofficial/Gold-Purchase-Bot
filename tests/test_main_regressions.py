@@ -570,3 +570,20 @@ class TestMenuButtons(unittest.IsolatedAsyncioTestCase):
             for menu_id in main.ADMIN_NAV_IDS:
                 await main.show_menu(context, 8, menu_id, user)
         context.bot.send_message.assert_not_called()
+
+
+class TestSafeOutput(unittest.TestCase):
+    def test_csv_quotes_commas_and_blocks_formulas(self):
+        text = main.rows_to_csv(("id", "name"), [(1, "a,b"), (2, "=HYPERLINK(1)"), (3, None)])
+        self.assertEqual(text, 'id,name\n1,"a,b"\n2,\'=HYPERLINK(1)\n3,\n')
+
+    def test_negative_numbers_stay_numbers(self):
+        self.assertEqual(main.rows_to_csv(("x",), [(-5,)]), "x\n-5\n")
+
+    def test_about_escapes_channel_underscores(self):
+        text = main.msg.about_message("nerkhedular", "ecogold_ir", "arz_247")
+        self.assertIn(r"@ecogold\_ir", text)
+        self.assertIn(r"@arz\_247", text)
+
+    def test_md_escapes_error_text(self):
+        self.assertEqual(main.md("no such table: price_history"), r"no such table: price\_history")
