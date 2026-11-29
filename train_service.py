@@ -44,14 +44,16 @@ def run_training() -> bool:
     try:
         metrics = train_and_save(db_path=str(db), models_dir=models_dir, triggered_by="train_service")
         for horizon, m in metrics.items():
+            if horizon == "_meta":
+                continue
             logger.info(
-                "Horizon %s | backend=%s | n_train=%s | n_test=%s | MAE=%s | MAPE=%s",
+                "Horizon %s | backend=%s | n_test=%s | MAE=%s | no-change MAE=%s | publishable=%s",
                 horizon,
                 m.get("backend"),
-                m.get("n_train"),
                 m.get("n_test"),
-                f"{m.get('mae', 0):,.0f}" if "mae" in m else "n/a",
-                f"{m.get('mape', 0):.2f}%" if "mape" in m else "n/a",
+                f"{m['mae']:.2f}%" if "mae" in m else "n/a",
+                f"{m['baseline_mae']:.2f}%" if "baseline_mae" in m else "n/a",
+                m.get("publishable"),
             )
         logger.info("Training cycle finished successfully")
         return True

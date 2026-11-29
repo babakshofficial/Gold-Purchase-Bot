@@ -45,6 +45,12 @@ def _pick_expected_return(prediction: dict, goal: str) -> tuple[float, str]:
     return r7, "7d"
 
 
+def required_horizons(goal: str | None) -> tuple[int, ...]:
+    """Forecast horizons (days) that _pick_expected_return reads for this goal."""
+    goal = goal if goal in GOALS else "medium"
+    return {"short": (1, 7), "medium": (7, 30)}.get(goal, (30,))
+
+
 def compute_signal(
     prediction: dict,
     goal: str | None = None,

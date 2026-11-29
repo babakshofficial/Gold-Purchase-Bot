@@ -15,7 +15,7 @@ from gold_fetch import fetch_and_parse_gold
 from market_indicators import RSI_LOOKBACK_HOURS, calculate_market_indicators
 from metals_fetch import METALS_CHANNEL_USERNAME, fetch_metals_prices
 from pricing import fair_gold_price
-from price_store import save_market_snapshot
+from price_store import market_frozen_hours, save_market_snapshot
 from usd_fetch import (
     USD_CHANNEL_FALLBACK,
     USD_CHANNEL_PRIMARY,
@@ -41,6 +41,8 @@ MAX_FETCH_ATTEMPTS = 5
 RETRY_BACKOFF_FACTOR = 2
 TREND_HOURS = 6
 CRAWL_INTERVAL_SEC = 600
+# Longer than a weekend market closure; unchanged beyond this means the source stopped.
+FROZEN_SOURCE_HOURS = 72
 
 
 # ================= DATABASE HELPERS FOR CRAWLER =================
@@ -115,6 +117,15 @@ def crawl_gold_market() -> bool:
                 usd_toman,
                 ounce,
                 fair_probe,
+            )
+            return False
+        frozen_hours = market_frozen_hours(tala, ounce)
+        if frozen_hours > FROZEN_SOURCE_HOURS:
+            logger.error(
+                "Crawler gold skipped: tala=%s ounce=%s unchanged for %.0f hours",
+                tala,
+                ounce,
+                frozen_hours,
             )
             return False
         fair_price = fair_gold_price(usd_toman, ounce)

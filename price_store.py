@@ -66,6 +66,20 @@ def data_freshness_problems(
     return problems
 
 
+def market_frozen_hours(tala: float, ounce: float, *, db_path: str | None = None) -> float:
+    """How long the stored crawler rows have shown exactly this gold and ounce price."""
+    with connection(db_path) as conn:
+        row = conn.execute(
+            """SELECT (julianday('now') - julianday(MIN(timestamp))) * 24
+               FROM price_history
+               WHERE source = 'crawler' AND id > COALESCE(
+                   (SELECT MAX(id) FROM price_history
+                    WHERE source = 'crawler' AND (tala_price != ? OR ounce_price != ?)), 0)""",
+            (tala, ounce),
+        ).fetchone()
+    return float(row[0] or 0.0)
+
+
 def count_redundant_price_rows(days: int = 30, db_path: str | None = None) -> int:
     """How many rows downsample_old_price_history would delete."""
     with connection(db_path) as conn:

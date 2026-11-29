@@ -1,5 +1,6 @@
 """User-facing message templates for the gold bot (friendly modern Persian)."""
 
+import re
 from datetime import datetime
 
 from telegram.helpers import escape_markdown
@@ -11,7 +12,7 @@ from pricing import MESGHAL_GRAMS
 
 BTN_ANALYSIS = "📊 تحلیل بازار"
 BTN_ADVISE = "🤖 تحلیل هوشمند"
-BTN_PREDICT = "🔮 پیش‌بینی قیمت"
+BTN_PREDICT = "🔮 بازه محتمل قیمت"
 BTN_SETGOAL = "🎯 تعیین هدف"
 BTN_CALC = "💰 محاسبه گرم"
 BTN_CHART_GOLD = "📈 نمودار قیمت طلا"
@@ -853,7 +854,7 @@ def help_message() -> str:
         "📚 **راهنمای استفاده**\n\n"
         "**دکمه‌ها:**\n"
         f"{BTN_ANALYSIS} — تحلیل بازار (طلا، نقره، مس)\n"
-        f"{BTN_PREDICT} — پیش‌بینی قیمت (۱/۷/۳۰ روز)\n"
+        f"{BTN_PREDICT} — بازه محتمل قیمت (۱/۳/۷ روز)\n"
         f"{BTN_SETGOAL} — تعیین هدف و ریسک‌پذیری\n"
         f"{BTN_ADVISE} — توصیه هوشمند شخصی‌سازی‌شده\n"
         f"{BTN_CRYPTO} — قیمت ارزهای دیجیتال\n"
@@ -866,7 +867,7 @@ def help_message() -> str:
         "**ویژگی‌ها:**\n"
         "🔔 اعلان خرید/فروش/حرکت قیمت\n"
         "📊 تحلیل لحظه‌ای بازار\n"
-        "🤖 پیش‌بینی مدل + توصیه LLM فارسی\n"
+        "🤖 بازه محتمل قیمت + توصیه فارسی\n"
         "🪙 قیمت BTC، ETH، TRX و USDT\n"
         "📈 نمودار روند قیمت (از منو)\n"
         "💼 پیگیری دارایی (طلا، نقد، BTC/ETH/TRX/USDT) و گزارش روزانه\n"
@@ -883,7 +884,7 @@ def about_message(usd_channel: str, gold_channel: str, crypto_channel: str = "ar
     return (
         "ℹ️ **درباره ربات**\n\n"
         "این ربات قیمت طلای ۱۸ عیار را با ترکیب دلار آزاد و اونس جهانی تحلیل می‌کند، "
-        "با مدل یادگیری ماشین قیمت آینده را پیش‌بینی می‌کند و توصیه فارسی ارائه می‌دهد.\n\n"
+        "بازه محتمل قیمت را از نوسان‌های گذشته حساب می‌کند و توصیه فارسی ارائه می‌دهد.\n\n"
         "**منابع قیمت:**\n"
         f"• دلار (فردایی تهران): @{usd_channel}\n"
         f"• طلا و اونس: @{gold_channel}\n"
@@ -926,44 +927,181 @@ def setgoal_saved(goal_fa: str, risk_fa: str) -> str:
 
 
 def predict_message(prediction: dict) -> str:
+    """The experimental XGBoost forecast, shown to admins only."""
+    lines = "".join(
+        f"📅 {label}: {prediction[f'pred_{h}d']:,.0f} "
+        f"({prediction[f'expected_return_{h}d']:+.2f}%)\n"
+        for h, label in ((1, "فردا"), (7, "۷ روز"), (30, "۳۰ روز"))
+    )
     return (
-        "🔮 **پیش‌بینی قیمت طلای ۱۸ عیار**\n\n"
+        "🧪 **مدل آزمایشی (فقط مدیر)**\n\n"
         f"🏷 قیمت فعلی: {prediction['price_now']:,.0f} تومان\n"
-        f"📅 فردا: {prediction['pred_1d']:,.0f} "
-        f"({prediction['expected_return_1d']:+.2f}%)\n"
-        f"📅 ۷ روز: {prediction['pred_7d']:,.0f} "
-        f"({prediction['expected_return_7d']:+.2f}%)\n"
-        f"📅 ۳۰ روز: {prediction['pred_30d']:,.0f} "
-        f"({prediction['expected_return_30d']:+.2f}%)\n\n"
-        f"💵 دلار: {prediction.get('usd_toman', 0):,.0f} تومان\n"
-        f"🌍 اونس: ${prediction.get('ounce', 0):,.2f}\n\n"
-        "⚠️ پیش‌بینی مدل آماری است و قطعی نیست."
+        f"{lines}\n"
+        "⚠️ این اعداد به کاربران نمایش داده نمی‌شوند."
     )
 
 
-def advise_header(signal_info: dict) -> str:
-    signal_fa = {"BUY": "خرید", "SELL": "فروش", "HOLD": "نگهداری"}.get(
-        signal_info["signal"], signal_info["signal"]
+def _bubble_line(outlook: dict) -> str:
+    line = f"🫧 حباب: {outlook['bubble_pct']:+.2f}%"
+    if outlook["bubble_percentile"] is not None:
+        line += f" (بالاتر از {outlook['bubble_percentile']:.0f}% روزهای گذشته)"
+    return line
+
+
+# Rules of the short outlook message.
+_CLEAR_ODDS = 0.60  # a horizon leans one way from here
+_FIRM_ODDS = 0.65  # medium rather than low confidence
+_COIN_FLIP_BAND = 0.05
+_WIDE_RANGE_PCT = 10.0  # half-width of the 7-day range
+_NEAR_ZERO_BUBBLE_PCT = 0.5
+_SYMMETRIC_GAP_PCT = 1.0
+
+
+def _fa_digits(text: str) -> str:
+    text = re.sub(r"(?<=\d)\.(?=\d)", "٫", text)  # decimal points only, not full stops
+    return text.translate(str.maketrans("0123456789%", "۰۱۲۳۴۵۶۷۸۹٪"))
+
+
+def _lean(up: float | None) -> int:
+    if up is None:
+        return 0
+    return 1 if up >= _CLEAR_ODDS else -1 if up <= 1 - _CLEAR_ODDS else 0
+
+
+def outlook_message(outlook: dict, status: str = "HOLD") -> str:
+    """Verdict, one probability, the 7-day move and one action. Plain text.
+
+    status is the market signal for the user's thresholds, so the advice here
+    never says "buy" while the market analysis says the price is too high.
+    """
+    odds = {o["days"]: o["up"] for o in outlook.get("odds", [])}
+    long_up, short_up = odds.get(30), odds.get(7)
+    long_lean, short_lean = _lean(long_up), _lean(short_up)
+    week = next((r for r in outlook.get("ranges", []) if r["days"] == 7), None)
+    now = outlook["price_now"]
+    down_pct = (1 - week["low"] / now) * 100 if week else 0.0
+    up_pct = (week["high"] / now - 1) * 100 if week else 0.0
+    wide = (down_pct + up_pct) / 2 > _WIDE_RANGE_PCT
+    expensive = status == "SELL"
+    conflict = expensive and long_lean > 0
+
+    long_text = {1: "گرایش بلندمدت صعودی", -1: "گرایش بلندمدت نزولی", 0: "بلندمدت بدون جهت مشخص"}[long_lean]
+    short_text = {1: "این هفته متمایل به بالا", -1: "این هفته متمایل به پایین", 0: "این هفته بدون جهت مشخص"}[short_lean]
+    firm = long_up is not None and abs(long_up - 0.5) >= _FIRM_ODDS - 0.5
+    confidence = "متوسط" if firm and not conflict and not wide else "پایین"
+    verdict = f"{long_text}، {short_text}"
+    if conflict:
+        verdict += "، اما قیمت فعلی گران است"
+    if long_up is None:
+        verdict, confidence = "سابقه کافی برای تعیین جهت نداریم", "پایین"
+
+    if long_up is None:
+        probability = "در دسترس نیست"
+    else:
+        side, share = ("بالاتر", long_up) if long_up >= 0.5 else ("پایین‌تر", 1 - long_up)
+        probability = f"در سابقه، {share:.0%} مواقع قیمت ۳۰ روز بعد {side} بوده"
+
+    if week is None:
+        move = "در دسترس نیست"
+    else:
+        # One ± figure only when both sides really are alike.
+        size = (
+            f"±{(down_pct + up_pct) / 2:.1f}%"
+            if abs(up_pct - down_pct) <= _SYMMETRIC_GAP_PCT
+            else f"از {down_pct:.1f}% کاهش تا {up_pct:.1f}% افزایش"
+        )
+        move = (
+            f"{size} تا هفت روز "
+            f"(حدود {week['low'] / 1e6:.1f} تا {week['high'] / 1e6:.1f} میلیون)"
+        )
+
+    if expensive:
+        advice = "بازار بالاتر از ارزش منصفانه است ← داده‌ها به صبر کردن متمایل‌اند"
+    elif long_up is None or abs(long_up - 0.5) < _COIN_FLIP_BAND or wide:
+        reason = "نوسان زیاد است" if wide else "احتمال‌ها نزدیک پنجاه‌پنجاه است"
+        advice = f"{reason} ← داده‌ها به صبر و دنبال نکردن قیمت متمایل‌اند"
+    elif long_lean > 0 and outlook["bubble_pct"] <= _NEAR_ZERO_BUBBLE_PCT:
+        advice = "حباب ناچیز یا منفی و گرایش صعودی ← داده‌ها به خرید پله‌ای یا نگهداری متمایل‌اند"
+    elif long_lean > 0:
+        advice = "گرایش صعودی ولی حباب مثبت ← داده‌ها به نگهداری و خرید نکردن فعلاً متمایل‌اند"
+    else:
+        advice = "گرایش صعودی دیده نمی‌شود ← داده‌ها به صبر متمایل‌اند"
+
+    return _fa_digits(
+        f"🧭 خلاصه: {verdict} (اطمینان {confidence})\n"
+        f"📊 احتمال: {probability}\n"
+        f"📏 بازه: {move}\n"
+        f"💡 پیشنهاد: {advice}\n"
+        "⚠️ این‌ها از سابقه قیمت است، نه تضمین آینده."
+    )
+
+
+_RISK_NOTES = {
+    "conservative": "با ریسک محافظه‌کارانه، خرید یا فروش را در چند مرحله کوچک انجام دهید.",
+    "medium": "با ریسک متوسط، بخشی را اکنون و بقیه را بعداً انجام دهید.",
+    "aggressive": "حتی با ریسک بالا، کف بازه را به‌عنوان زیان ممکن در نظر بگیرید.",
+}
+
+
+def advice_header(
+    outlook: dict, status: str, goal: str, goal_fa: str, risk: str, risk_fa: str
+) -> str:
+    signal_fa = {"BUY": "خرید", "SELL": "فروش", "HOLD": "نگهداری"}[status]
+    emoji = {"BUY": "🟢", "SELL": "🔴", "HOLD": "🟡"}[status]
+    week = next((r for r in outlook["ranges"] if r["days"] == 7), None)
+    risk_line = ""
+    if week:
+        drop = (week["low"] / outlook["price_now"] - 1) * 100
+        risk_line = f"📉 کف بازه ۷ روزه: {week['low']:,.0f} ({drop:+.1f}%)\n"
+    long_note = (
+        "ℹ️ برای هدف بلندمدت پیش‌بینی نداریم؛ این سیگنال فقط درباره زمان ورود است.\n"
+        if goal in ("long", "wedding", "inflation")
+        else ""
     )
     return (
-        f"{signal_info['emoji']} **سیگنال شخصی: {signal_fa}**\n"
-        f"🎯 {signal_info['goal_fa']} | ⚖️ {signal_info['risk_fa']}\n"
-        f"📈 بازده مورد انتظار ({signal_info['horizon']}): "
-        f"{signal_info['expected_return']:+.2f}%\n"
-        f"_{signal_info['reason_fa']}_\n"
+        f"{emoji} **سیگنال بازار: {signal_fa}**\n"
+        "بر اساس آستانه‌های شما، همان سیگنال «تحلیل بازار».\n\n"
+        f"🎯 {goal_fa} | ⚖️ {risk_fa}\n"
+        f"{_bubble_line(outlook)}\n"
+        f"{risk_line}"
+        f"{long_note}"
+        f"💡 {_RISK_NOTES.get(risk, _RISK_NOTES['medium'])}"
     )
+
+
+def range_health_alert(drifted: list, coverage: dict) -> str:
+    lines = "\n".join(f"• {h} روز: {coverage[h][0]:.0%}" for h in drifted)
+    return f"⚠️ دقت بازه قیمت از هدف ۸۰٪ فاصله گرفته است:\n{lines}"
+
+
+def range_health_lines(report: dict) -> str:
+    lines = ["📏 **بازه قیمت (آنچه کاربران می‌بینند)**"]
+    for h, (rate, checked) in report["coverage"].items():
+        if rate is not None:
+            lines.append(f"• {h} روز: {rate:.0%} درست از {checked} آزمون")
+    shadow = report.get("shadow")
+    if shadow:
+        lines.append(
+            f"🧪 مدل سایه حباب (۷ روز): خطا={shadow['mae']:.2f}% | "
+            f"بدون تغییر={shadow['baseline_mae']:.2f}%"
+        )
+    return "\n".join(lines)
 
 
 def model_metrics_message(metrics: dict) -> str:
     if not metrics:
         return "📊 متریک مدل: هنوز آموزشی ثبت نشده."
-    lines = ["📊 **متریک آخرین آموزش مدل**"]
+    lines = ["📊 **متریک آخرین آموزش مدل**", "خطا هرچه کمتر از «بدون تغییر» باشد بهتر است."]
     for hor, m in metrics.items():
         if not isinstance(m, dict):
             continue
+        if "baseline_mae" not in m:
+            lines.append(f"• {hor}: متریک قدیمی؛ مدل را دوباره آموزش دهید (پنهان از کاربران)")
+            continue
+        shown = "✅ نمایش به کاربران" if m.get("publishable") else "❌ پنهان از کاربران"
         lines.append(
-            f"• {hor}: MAE={m.get('mae', 0):.2f}% | "
-            f"MAPE={m.get('mape', 0):.1f}% | backend={m.get('backend', '?')}"
+            f"• {hor}: خطا={m.get('mae', 0):.2f}% | بدون تغییر={m['baseline_mae']:.2f}% | "
+            f"جهت درست={m.get('dir_acc', 0):.0f}% | آزمون={m.get('n_test', 0):.0f} | {shown}"
         )
     return "\n".join(lines)
 
@@ -1038,8 +1176,8 @@ def admin_ml_history_message(entries: list) -> str:
         if e.get("success") and e.get("metrics"):
             parts = []
             for hor, m in e["metrics"].items():
-                if isinstance(m, dict) and "mape" in m:
-                    parts.append(f"{hor} MAPE={m['mape']:.1f}%")
+                if isinstance(m, dict) and "baseline_mae" in m:
+                    parts.append(f"{hor}: {m['mae']:.2f}% / {m['baseline_mae']:.2f}%")
             if parts:
                 lines.append("   " + " | ".join(parts))
         if e.get("error"):

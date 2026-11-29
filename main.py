@@ -57,7 +57,7 @@ from plotting import (
     set_persian_ylabel,
     finalize_chart,
     apply_rtl_xaxis,
-    generate_prediction_chart,
+    generate_range_chart,
 )
 setup_matplotlib_persian()
 from dataclasses import replace
@@ -110,7 +110,8 @@ from predictor import (
     clear_models,
     TrainingBusyError,
 )
-from goal_engine import compute_signal, GOAL_LABELS_FA, RISK_LABELS_FA, GOALS, RISKS
+from price_model import build_outlook, health_report
+from goal_engine import compute_signal, required_horizons, GOAL_LABELS_FA, RISK_LABELS_FA, GOALS, RISKS
 from advisor import get_persian_advice
 from changelog import (
     build_change_context,
@@ -2048,28 +2049,21 @@ async def gold_analysis(update: Update, context: ContextTypes.DEFAULT_TYPE, quer
         await processing_msg.edit_text(msg.ERROR_FETCH, reply_markup=kb_back(NAV_MAIN))
 
 
-async def _send_prediction_bundle(context, chat_id, prediction, *, stale: bool = False):
-    text = msg.predict_message(prediction)
+async def _send_outlook(context, chat_id, outlook, *, status: str, stale: bool = False):
+    text = msg.outlook_message(outlook, status)
     if stale:
-        text += msg.STALE_DATA_NOTE
+        text += msg.STALE_DATA_NOTE_PLAIN
     chart = None
     try:
-        tail = daily_history_tail(days=30)
-        chart = generate_prediction_chart(tail, prediction)
+        chart = generate_range_chart(daily_history_tail(days=30), outlook)
     except Exception:
-        logger.exception("prediction chart failed")
+        logger.exception("range chart failed")
     if chart:
         await context.bot.send_photo(
-            chat_id=chat_id,
-            photo=chart,
-            caption=text,
-            parse_mode="Markdown",
-            reply_markup=kb_back(NAV_MAIN),
+            chat_id=chat_id, photo=chart, caption=text, reply_markup=kb_back(NAV_MAIN)
         )
     else:
-        await context.bot.send_message(
-            chat_id, text, parse_mode="Markdown", reply_markup=kb_back(NAV_MAIN)
-        )
+        await context.bot.send_message(chat_id, text, reply_markup=kb_back(NAV_MAIN))
 
 
 async def predict_command(update: Update, context: ContextTypes.DEFAULT_TYPE, query=None):
@@ -2078,30 +2072,25 @@ async def predict_command(update: Update, context: ContextTypes.DEFAULT_TYPE, qu
     if query:
         await query.answer()
         await delete_message_safe(query.message)
-    if not models_ready():
-        await context.bot.send_message(
-            chat_id, msg.PREDICT_MODELS_MISSING, parse_mode="Markdown", reply_markup=kb_back(NAV_MAIN)
-        )
-        return
     processing = await context.bot.send_message(chat_id, msg.PROCESSING)
     try:
         try:
             tala, ounce, usd, stale = await asyncio.to_thread(fetch_current_prices)
         except Exception:
-            logger.warning("No usable prices for a forecast", exc_info=True)
+            logger.warning("No usable prices for an outlook", exc_info=True)
             await processing.edit_text(msg.ERROR_FETCH, reply_markup=kb_back(NAV_MAIN))
             return
-        prediction = predict_future(live_tala=tala, live_usd=usd, live_ounce=ounce)
-        if not prediction.get("model_ready"):
-            await processing.edit_text(msg.PREDICT_MODELS_MISSING, reply_markup=kb_back(NAV_MAIN))
-            return
+        outlook = await asyncio.to_thread(build_outlook, tala, usd, ounce)
+        settings = get_user_settings(user.id)
+        status = analyze_market(
+            tala, usd, ounce, settings["buy_threshold"], settings["wait_threshold"]
+        )[4]
         await delete_message_safe(processing)
-        await _send_prediction_bundle(context, chat_id, prediction, stale=stale)
-        await audit_log(context, user.id, user.username, "/predict", "Prediction sent")
+        await _send_outlook(context, chat_id, outlook, status=status, stale=stale)
+        await audit_log(context, user.id, user.username, "/predict", "Price ranges sent")
     except Exception:
         logger.exception("predict_command failed")
         await processing.edit_text(msg.ERROR_GENERIC, reply_markup=kb_back(NAV_MAIN))
-
 
 async def setgoal_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
@@ -2172,7 +2161,8 @@ async def advise_command(update: Update, context: ContextTypes.DEFAULT_TYPE, que
 
     add_or_update_user(user.id, user.username, user.first_name)
     settings = get_user_settings(user.id)
-    if not settings.get("invest_goal") or not settings.get("risk_profile"):
+    goal, risk = settings.get("invest_goal"), settings.get("risk_profile")
+    if not goal or not risk:
         await context.bot.send_message(
             chat_id, msg.SETGOAL_NEED_GOAL, parse_mode="Markdown",
             reply_markup=InlineKeyboardMarkup([
@@ -2182,29 +2172,22 @@ async def advise_command(update: Update, context: ContextTypes.DEFAULT_TYPE, que
         )
         return
 
-    if not models_ready():
-        await context.bot.send_message(
-            chat_id, msg.PREDICT_MODELS_MISSING, parse_mode="Markdown", reply_markup=kb_back(NAV_MAIN)
-        )
-        return
-
     processing = await context.bot.send_message(chat_id, msg.PROCESSING)
     try:
         try:
             tala, ounce, usd, stale = await asyncio.to_thread(fetch_current_prices)
         except Exception:
-            logger.warning("No usable prices for a forecast", exc_info=True)
+            logger.warning("No usable prices for advice", exc_info=True)
             await processing.edit_text(msg.ERROR_FETCH, reply_markup=kb_back(NAV_MAIN))
             return
-        prediction = predict_future(live_tala=tala, live_usd=usd, live_ounce=ounce)
-        if not prediction.get("model_ready"):
-            await processing.edit_text(msg.PREDICT_MODELS_MISSING, reply_markup=kb_back(NAV_MAIN))
-            return
-
-        signal_info = compute_signal(
-            prediction, settings["invest_goal"], settings["risk_profile"]
-        )
-        prediction["expected_return"] = signal_info["expected_return"]
+        outlook = await asyncio.to_thread(build_outlook, tala, usd, ounce)
+        # The same verdict as the market analysis, so the two can never disagree.
+        status = analyze_market(
+            tala, usd, ounce, settings["buy_threshold"], settings["wait_threshold"]
+        )[4]
+        status = {"BUY": "BUY", "SELL": "SELL"}.get(status, "HOLD")
+        goal_fa = GOAL_LABELS_FA.get(goal, goal)
+        risk_fa = RISK_LABELS_FA.get(risk, risk)
 
         portfolio = get_user_portfolio(user.id)
         port_snip = None
@@ -2216,25 +2199,25 @@ async def advise_command(update: Update, context: ContextTypes.DEFAULT_TYPE, que
             }
 
         advice = await get_persian_advice(
-            user_goal=signal_info["goal_fa"],
-            user_risk=signal_info["risk_fa"],
-            prediction=prediction,
-            signal=signal_info["signal"],
+            user_goal=goal_fa,
+            user_risk=risk_fa,
+            outlook=outlook,
+            signal=status,
             portfolio=port_snip,
         )
         await delete_message_safe(processing)
-        await _send_prediction_bundle(context, chat_id, prediction, stale=stale)
+        header = msg.advice_header(outlook, status, goal, goal_fa, risk, risk_fa)
+        if stale:
+            header += msg.STALE_DATA_NOTE
         await context.bot.send_message(
-            chat_id, msg.advise_header(signal_info), parse_mode="Markdown", reply_markup=kb_home()
+            chat_id, header, parse_mode="Markdown", reply_markup=kb_home()
         )
         # Model-written text is sent plain: stray * or _ would make Telegram reject Markdown.
         chunks = msg.split_message(f"{advice}\n\n⚠️ مسئولیت تصمیم با شماست.")
         for chunk in chunks[:-1]:
             await context.bot.send_message(chat_id, chunk, reply_markup=kb_home())
         await context.bot.send_message(chat_id, chunks[-1], reply_markup=kb_back(NAV_MAIN))
-        await audit_log(
-            context, user.id, user.username, "/advise", f"Signal {signal_info['signal']}"
-        )
+        await audit_log(context, user.id, user.username, "/advise", f"Signal {status}")
     except Exception:
         logger.exception("advise_command failed")
         try:
@@ -3574,6 +3557,7 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
     elif query.data == "ml_metrics":
         metrics = backtest_summary()
         text = msg.model_metrics_message(metrics)
+        text = msg.range_health_lines(await asyncio.to_thread(health_report)) + "\n\n" + text
         try:
             from predictor import backtest_summary_full
             full = backtest_summary_full()
@@ -4126,6 +4110,19 @@ async def startup_train_background(application):
         logger.exception("Startup training failed")
 
 
+async def check_range_health(context: ContextTypes.DEFAULT_TYPE):
+    """Record how the price ranges and shadow model are doing; tell admins on drift."""
+    try:
+        report = await asyncio.to_thread(health_report)
+        logger.info("Range health: %s", report)
+        if report["drifted"]:
+            await _notify_admins(
+                context, msg.range_health_alert(report["drifted"], report["coverage"])
+            )
+    except Exception:
+        logger.exception("Range health check failed")
+
+
 async def scheduled_train_job(context: ContextTypes.DEFAULT_TYPE):
     try:
         await asyncio.to_thread(train_and_save, triggered_by="scheduled")
@@ -4430,6 +4427,7 @@ async def monitor_prices(context: ContextTypes.DEFAULT_TYPE):
                 and prediction.get("model_ready")
                 and invest_goal
                 and risk_profile
+                and set(required_horizons(invest_goal)) <= set(prediction.get("reliable_horizons") or [])
             )
             if use_ml:
                 signal_info = compute_signal(prediction, invest_goal, risk_profile)
@@ -4786,6 +4784,7 @@ def main():
             job_queue.run_repeating(check_data_freshness, interval=FRESHNESS_CHECK_INTERVAL_SEC, first=300)
             train_interval_sec = config.train_interval_hours() * 3600
             job_queue.run_repeating(scheduled_train_job, interval=train_interval_sec, first=train_interval_sec)
+            job_queue.run_repeating(check_range_health, interval=7 * 24 * 3600, first=600)
             job_queue.run_daily(database_backup_job, time=time(hour=4, minute=0, tzinfo=TEHRAN_TZ))
             daily_time = time(hour=9, minute=0, tzinfo=TEHRAN_TZ)
             portfolio_time = time(hour=14, minute=0, tzinfo=TEHRAN_TZ)

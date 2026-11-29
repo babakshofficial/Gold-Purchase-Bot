@@ -10,6 +10,7 @@ import pickle
 import shutil
 import tempfile
 from contextlib import contextmanager
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +25,14 @@ logger = logging.getLogger("gold_bot")
 
 DEFAULT_MODELS_DIR = config.models_dir()
 HORIZONS = (1, 7, 30)
+# Days a target may fall after its horizon when that date has no prices.
+HORIZON_TOLERANCE_DAYS = {1: 0, 7: 1, 30: 3}
+MIN_TRAIN_ROWS = 40
+REFIT_EVERY_ROWS = 5
+# Evidence needed before a horizon is shown to users.
+MIN_SCORED_ROWS = 30
+MIN_SCORED_WINDOWS = 3  # scored rows must span this many horizon lengths
+MIN_IMPROVEMENT = 0.02  # error must be this much below the "no change" error
 FEATURE_FILE = "feature_columns.json"
 METRICS_FILE = "metrics.json"
 BACKEND_FILE = "backend.json"
@@ -324,12 +333,29 @@ def build_feature_matrix(data: dict[str, np.ndarray]) -> tuple[np.ndarray, list[
     targets: dict[int, np.ndarray] = {}
     for h in HORIZONS:
         y = np.full_like(tala, np.nan)
-        if h < len(tala):
-            future = tala[h:]
-            base = tala[:-h]
-            y[:-h] = (future - base) / np.where(base == 0, np.nan, base)
+        ends = _target_rows(data.get("days"), len(tala), h)
+        known = ends >= 0
+        base = tala[known]
+        y[known] = (tala[ends[known]] - base) / np.where(base == 0, np.nan, base)
         targets[h] = y
     return X, names, targets
+
+
+def _day_numbers(days, n: int) -> np.ndarray:
+    """Calendar day number of each bar; consecutive when no dates are given."""
+    if days is None:
+        return np.arange(n)
+    return np.array([date.fromisoformat(str(d)[:10]).toordinal() for d in days], dtype=int)
+
+
+def _target_rows(days, n: int, horizon: int) -> np.ndarray:
+    """Row holding the price ``horizon`` calendar days after each row, or -1."""
+    numbers = _day_numbers(days, n)
+    wanted = numbers + horizon
+    rows = np.searchsorted(numbers, wanted)
+    found = rows < n
+    found[found] = numbers[rows[found]] - wanted[found] <= HORIZON_TOLERANCE_DAYS.get(horizon, 0)
+    return np.where(found, rows, -1)
 
 
 def _make_model():
@@ -350,52 +376,69 @@ def _make_model():
 
 
 def _score_holdout(pred: np.ndarray, y_test: np.ndarray) -> dict[str, float]:
-    """Holdout scores. MAE stays in percentage points for the admin panel."""
-    err = np.abs(pred - y_test)
-    mae = float(np.mean(err))
-    denom = np.abs(y_test)
-    mape_mask = denom > 1e-8
-    if np.any(mape_mask):
-        mape = float(np.mean(err[mape_mask] / denom[mape_mask]) * 100.0)
-    else:
-        mape = 0.0
-    direction_mask = np.abs(y_test) > 1e-8
-    if np.any(direction_mask):
-        dir_acc = float(
-            np.mean(np.sign(pred[direction_mask]) == np.sign(y_test[direction_mask])) * 100.0
-        )
-    else:
-        dir_acc = 0.0
+    """Scores against the "price will not change" guess. Errors are in percentage points."""
+    mae = float(np.mean(np.abs(pred - y_test)))
+    baseline = float(np.mean(np.abs(y_test)))
+    moved = np.abs(y_test) > 1e-8
+    dir_acc = (
+        float(np.mean(np.sign(pred[moved]) == np.sign(y_test[moved])) * 100.0)
+        if np.any(moved)
+        else 0.0
+    )
     return {
         "mae_return": mae,
         "mae": mae * 100.0,
-        "mape": mape,
+        "baseline_mae": baseline * 100.0,
         "dir_acc": dir_acc,
     }
 
 
-def _train_one(X: np.ndarray, y: np.ndarray) -> tuple[Any, dict]:
+def _walk_forward(
+    X: np.ndarray, y: np.ndarray, made_on: np.ndarray, known_on: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Forecast each row with a model fitted only on outcomes known on that day."""
+    preds: list[float] = []
+    actual: list[float] = []
+    model = None
+    since_fit = 0
+    for i in range(len(X)):
+        if model is None or since_fit >= REFIT_EVERY_ROWS:
+            known = known_on <= made_on[i]
+            if known.sum() < MIN_TRAIN_ROWS:
+                continue
+            model = _make_model()
+            model.fit(X[known], y[known])
+            since_fit = 0
+        preds.append(float(np.asarray(model.predict(X[i : i + 1])).ravel()[0]))
+        actual.append(float(y[i]))
+        since_fit += 1
+    return np.array(preds), np.array(actual)
+
+
+def _train_one(
+    X: np.ndarray, y: np.ndarray, horizon: int = 1, days=None
+) -> tuple[Any, dict]:
     mask = np.isfinite(y) & np.all(np.isfinite(X), axis=1)
     Xv, yv = X[mask], y[mask]
-    if len(Xv) < 40:
+    if len(Xv) < MIN_TRAIN_ROWS:
         raise RuntimeError(f"Not enough samples to train ({len(Xv)})")
 
-    split = int(len(Xv) * 0.8)
-    X_train, X_test = Xv[:split], Xv[split:]
-    y_train, y_test = yv[:split], yv[split:]
+    numbers = _day_numbers(days, len(y))
+    ends = _target_rows(days, len(y), horizon)[mask]
+    pred, actual = _walk_forward(Xv, yv, numbers[mask], numbers[ends])
 
-    holdout = _make_model()
-    holdout.fit(X_train, y_train)
-
-    metrics: dict[str, float] = {
-        "n_train": float(len(X_train)),
-        "n_test": float(len(X_test)),
+    metrics: dict[str, Any] = {
+        "n_test": float(len(actual)),
         "backend": "xgboost" if HAS_XGBOOST else "ridge",
         "target": TARGET_MODE,
+        "publishable": False,
     }
-    if len(X_test) > 0:
-        pred = np.asarray(holdout.predict(X_test), dtype=float)
-        metrics.update(_score_holdout(pred, y_test))
+    if len(actual):
+        metrics.update(_score_holdout(pred, actual))
+        metrics["publishable"] = bool(
+            len(actual) >= max(MIN_SCORED_ROWS, MIN_SCORED_WINDOWS * horizon)
+            and metrics["mae"] < metrics["baseline_mae"] * (1 - MIN_IMPROVEMENT)
+        )
 
     model = _make_model()
     model.fit(Xv, yv)
@@ -609,7 +652,7 @@ def _train_and_save_locked(db_path: str | None, models_dir: Path, triggered_by: 
         X, names, targets = build_feature_matrix(data)
         all_metrics: dict[str, Any] = {}
         for h in HORIZONS:
-            model, metrics = _train_one(X, targets[h])
+            model, metrics = _train_one(X, targets[h], h, data.get("days"))
             joblib.dump(model, staging / f"model_{h}d.pkl")
             all_metrics[f"{h}d"] = metrics
             logger.info("Trained model_%sd: %s", h, metrics)
@@ -734,6 +777,16 @@ def _load_models(models_dir: Path):
     return models, cols
 
 
+def reliable_horizons(models_dir: Path | str = DEFAULT_MODELS_DIR) -> list[int]:
+    """Horizons whose last scoring beat "no change". Old or unreadable metrics count as none."""
+    try:
+        metrics = backtest_summary(models_dir)
+        return [h for h in HORIZONS if metrics.get(f"{h}d", {}).get("publishable") is True]
+    except Exception:
+        logger.warning("Could not read model metrics", exc_info=True)
+        return []
+
+
 def predict_future(
     db_path: str | None = None,
     models_dir: Path | str = DEFAULT_MODELS_DIR,
@@ -846,6 +899,7 @@ def predict_future(
             "usd_toman": live_usd if live_usd is not None else float(data["usd"][-1]),
             "ounce": live_ounce if live_ounce is not None else float(data["ounce"][-1]),
             "error": None,
+            "reliable_horizons": reliable_horizons(models_dir),
         }
         result["expected_return"] = result["expected_return_7d"]
         try:

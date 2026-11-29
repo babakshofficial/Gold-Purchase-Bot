@@ -466,35 +466,35 @@ class TestCachedPrices(_DbTestCase):
 
 
 class TestPredictionsAndAdvice(_DbTestCase):
-    PREDICTION = {
-        "model_ready": True, "price_now": 1.0, "pred_1d": 1.0, "pred_7d": 1.0, "pred_30d": 1.0,
-        "expected_return_1d": 1.0, "expected_return_7d": 1.0, "expected_return_30d": 1.0,
-        "expected_return": 1.0, "usd_toman": 1.0, "ounce": 1.0,
+    OUTLOOK = {
+        "price_now": 1.0, "usd_toman": 1.0, "ounce": 1.0, "fair": 1.0, "bubble_pct": 0.0,
+        "bubble_percentile": 50.0, "scenarios": [],
+        "ranges": [{"days": 7, "low": 0.9, "high": 1.1, "coverage": 0.8, "checked": 40}],
     }
-
     def _patches(self, stale=False):
         return (
             mock.patch.object(main, "models_ready", return_value=True),
             mock.patch.object(main, "fetch_current_prices", return_value=(*PRICES[:3], stale)),
-            mock.patch.object(main, "predict_future", return_value=dict(self.PREDICTION)),
+            mock.patch.object(main, "analyze_market", return_value=(1, 0, "", "", "HOLD")),
             mock.patch.object(main, "daily_history_tail", return_value=[]),
-            mock.patch.object(main, "generate_prediction_chart", return_value=None),
+            mock.patch.object(main, "generate_range_chart", return_value=None),
+            mock.patch.object(main, "build_outlook", return_value=dict(self.OUTLOOK)),
         )
 
     async def test_predict_refuses_when_no_usable_prices(self):
         context = _context()
-        with mock.patch.object(main, "models_ready", return_value=True), mock.patch.object(
+        with mock.patch.object(
             main, "fetch_current_prices", side_effect=RuntimeError("down")
-        ), mock.patch.object(main, "predict_future") as predict:
+        ), mock.patch.object(main, "build_outlook") as predict:
             await main.predict_command(_message_update(), context)
         predict.assert_not_called()
 
     async def test_predict_warns_on_stale_prices(self):
         context = _context()
         p = self._patches(stale=True)
-        with p[0], p[1], p[2], p[3], p[4]:
+        with p[0], p[1], p[2], p[3], p[4], p[5]:
             await main.predict_command(_message_update(), context)
-        self.assertTrue(any(main.msg.STALE_DATA_NOTE in text for text, _ in _sent(context)))
+        self.assertTrue(any(main.msg.STALE_DATA_NOTE_PLAIN in text for text, _ in _sent(context)))
 
     async def test_advice_text_is_sent_without_markdown_and_once(self):
         main.add_or_update_user(1, "u", "n")
@@ -502,7 +502,7 @@ class TestPredictionsAndAdvice(_DbTestCase):
         context = _context()
         advice = "متن *نامتوازن _مدل"
         p = self._patches()
-        with p[0], p[1], p[2], p[3], p[4], mock.patch.object(
+        with p[0], p[1], p[2], p[3], p[4], p[5], mock.patch.object(
             main, "get_persian_advice", mock.AsyncMock(return_value=advice)
         ):
             await main.advise_command(_message_update(), context)

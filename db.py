@@ -22,6 +22,12 @@ DEFAULT_WAIT_THRESHOLD = 500_000
 DEFAULT_SIGNIFICANT_MOVE_THRESHOLD = 700_000
 
 _TABLES = (
+    """CREATE TABLE IF NOT EXISTS daily_history (
+        day TEXT PRIMARY KEY,
+        tala_price REAL NOT NULL,
+        usd_price REAL NOT NULL,
+        source TEXT
+    )""",
     f"""CREATE TABLE IF NOT EXISTS users (
         user_id INTEGER PRIMARY KEY,
         username TEXT,
