@@ -26,8 +26,34 @@ ZARPAY_POST = """
 🕰 زمان: 1405/07/12 - 06:43
 """
 
+# Layout used by the channel since late November 2026: plain "طلا", value and unit on separate lines.
+ZARPAY_POST_NEW = """زرپی | معامله‌ی 24 ساعته طلا، نقره و مس
+🌕
+طلا: 26,592,093
+تومان
+⬆️
+1.71%
+🪙
+نقره: 435,100
+تومان
+⬆️
+2.99%
+🟤
+مس: 3,182
+تومان
+⬆️
+3.71%
+🕰
+زمان: 1405/09/08 - 12:01
+"""
+
 
 class TestMetalsFetch(unittest.TestCase):
+    def test_parse_new_layout(self):
+        self.assertEqual(
+            parse_zarpay_post(ZARPAY_POST_NEW), (26_592_093.0, 435_100.0, 3_182.0)
+        )
+
     def test_parse_zarpay_post(self):
         parsed = parse_zarpay_post(ZARPAY_POST)
         self.assertIsNotNone(parsed)

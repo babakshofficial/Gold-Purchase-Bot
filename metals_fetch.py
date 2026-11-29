@@ -105,7 +105,7 @@ def parse_zarpay_post(text: str) -> tuple[float, float, float] | None:
     """Parse Zarpay724 post: gold 18k, silver, copper — all Toman per gram."""
     text = normalize(text)
     gold_m = re.search(
-        r"طل(?:ای|ا)\s*18\s*عیار\s*:\s*([\d,]+)\s*تومان",
+        r"طل(?:ای|ا)(?:\s*18\s*عیار)?\s*:\s*([\d,]+)\s*تومان",
         text,
     )
     silver_m = re.search(r"نقره\s*:\s*([\d,]+)\s*تومان", text)

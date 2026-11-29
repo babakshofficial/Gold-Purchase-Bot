@@ -321,7 +321,9 @@ class TestErrorHandler(unittest.IsolatedAsyncioTestCase):
         update = Update(1)
         with mock.patch.object(Update, "effective_chat", new_callable=mock.PropertyMock, return_value=mock.Mock(id=5)):
             await main.on_error(update, context)
-        context.bot.send_message.assert_awaited_once_with(5, main.msg.ERROR_GENERIC)
+        context.bot.send_message.assert_awaited_once_with(
+            5, main.msg.ERROR_GENERIC, reply_markup=main.kb_home()
+        )
 
     async def test_network_errors_do_not_message_anyone(self):
         context = _context()

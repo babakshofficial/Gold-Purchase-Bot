@@ -50,6 +50,8 @@ BTN_BROADCAST_CANCEL = "❌ لغو"
 BTN_ABOUT = "ℹ️ درباره ما"
 BTN_HELP = "📚 راهنما"
 BTN_BACK = "🔙 بازگشت"
+BTN_HOME = "🏠 منوی اصلی"
+BTN_SET_PORTFOLIO = "💼 ثبت دارایی"
 BTN_BACK_MAIN = "🔙 بازگشت به منو اصلی"
 BTN_BACK_PREV = "🔙 بازگشت به منو پیشین"
 BTN_CANCEL = "❌ لغو"
@@ -424,6 +426,16 @@ def threshold_saved(threshold_type: str, value: int) -> str:
 
 # ================= ALERTS =================
 
+def _alert_hint(personal: bool) -> str:
+    if personal:
+        return (
+            "🎯 این سیگنال شخصی بر اساس پیش‌بینی مدل برای هدف و ریسک شماست، "
+            "نه وضعیت لحظه‌ای بازار.\n"
+            f"برای جزئیات بیشتر دکمه «{BTN_ADVISE}» را بزنید"
+        )
+    return f"برای جزئیات بیشتر دکمه «{BTN_ANALYSIS}» را بزنید"
+
+
 def alert_buy(
     analysis_time: str,
     verdict: str,
@@ -431,6 +443,7 @@ def alert_buy(
     tala: int,
     fair: int,
     portfolio_footer: str = "",
+    personal: bool = False,
 ) -> str:
     return (
         f"🔔 **هشدار خرید!**\n"
@@ -439,7 +452,7 @@ def alert_buy(
         f"📊 اختلاف: {var:,} تومان\n"
         f"🏷 قیمت بازار: {tala:,} تومان\n"
         f"⚖️ قیمت منصفانه: {fair:,} تومان\n\n"
-        f"برای جزئیات بیشتر /gold را بزنید"
+        f"{_alert_hint(personal)}"
         f"{portfolio_footer}"
     )
 
@@ -451,6 +464,7 @@ def alert_sell(
     tala: int,
     fair: int,
     portfolio_footer: str = "",
+    personal: bool = False,
 ) -> str:
     return (
         f"🔔 **هشدار فروش!**\n"
@@ -459,7 +473,7 @@ def alert_sell(
         f"📊 اختلاف: {var:,} تومان\n"
         f"🏷 قیمت بازار: {tala:,} تومان\n"
         f"⚖️ قیمت منصفانه: {fair:,} تومان\n\n"
-        f"برای جزئیات بیشتر /gold را بزنید"
+        f"{_alert_hint(personal)}"
         f"{portfolio_footer}"
     )
 
@@ -482,7 +496,7 @@ def alert_significant_move(
         f"📊 اختلاف: {var:,} تومان\n"
         f"🏷 قیمت بازار: {tala:,} تومان\n"
         f"⚖️ قیمت منصفانه: {fair:,} تومان\n\n"
-        f"برای جزئیات بیشتر /gold را بزنید"
+        f"برای جزئیات بیشتر دکمه «{BTN_ANALYSIS}» را بزنید"
         f"{portfolio_footer}"
     )
 
@@ -631,13 +645,13 @@ def portfolio_prompt_usdt(current: float = 0, show_current: bool = False) -> str
 
 PORTFOLIO_EMPTY_ERROR = (
     "❌ حداقل یکی از دارایی‌ها باید بیشتر از صفر باشد.\n"
-    "لطفاً دوباره `/portfolio` را بزنید."
+    "لطفاً دکمه «به‌روزرسانی دارایی» را بزنید و دوباره وارد کنید."
 )
 
 PORTFOLIO_SAVED = (
     "✅ **دارایی‌های شما ثبت شد!**\n\n"
     "از این لحظه، ارزش و سود/زیان نسبت به قیمت‌های فعلی محاسبه می‌شود.\n"
-    "برای مشاهده `/portfolio` و برای گزارش روزانه، در تنظیمات «گزارش روزانه دارایی» را فعال کنید."
+    "برای مشاهده دکمه «دارایی من» را بزنید و برای گزارش روزانه، در تنظیمات «گزارش روزانه دارایی» را فعال کنید."
 )
 
 
@@ -827,7 +841,7 @@ def portfolio_daily_report(
 
 PORTFOLIO_NOT_SET = (
     "💼 **هنوز دارایی ثبت نکرده‌اید**\n\n"
-    "با `/portfolio` می‌توانید طلا، نقره، مس، نقد تومان، دلار و ارزهای دیجیتال "
+    "با دکمه «ثبت دارایی» می‌توانید طلا، نقره، مس، نقد تومان، دلار و ارزهای دیجیتال "
     "(BTC، ETH، TRX، USDT) خود را ثبت کنید و هر روز ارزش و سود/زیان را دریافت کنید."
 )
 
@@ -837,19 +851,18 @@ PORTFOLIO_NOT_SET = (
 def help_message() -> str:
     return (
         "📚 **راهنمای استفاده**\n\n"
-        "**دستورات:**\n"
-        "/start — شروع و منوی اصلی\n"
-        "/gold — تحلیل بازار (طلا، نقره، مس)\n"
-        "/predict — پیش‌بینی قیمت (۱/۷/۳۰ روز)\n"
-        "/setgoal — تعیین هدف و ریسک‌پذیری\n"
-        "/advise — توصیه هوشمند شخصی‌سازی‌شده\n"
-        "/crypto — قیمت ارزهای دیجیتال\n"
-        "/portfolio — ثبت و مشاهده دارایی\n"
-        "/history — تاریخچه قیمت\n"
-        "/settings — تنظیمات\n"
-        "/calc — تبدیل تومان به گرم طلا\n"
-        "/help — این راهنما\n"
-        "/about — درباره ربات\n\n"
+        "**دکمه‌ها:**\n"
+        f"{BTN_ANALYSIS} — تحلیل بازار (طلا، نقره، مس)\n"
+        f"{BTN_PREDICT} — پیش‌بینی قیمت (۱/۷/۳۰ روز)\n"
+        f"{BTN_SETGOAL} — تعیین هدف و ریسک‌پذیری\n"
+        f"{BTN_ADVISE} — توصیه هوشمند شخصی‌سازی‌شده\n"
+        f"{BTN_CRYPTO} — قیمت ارزهای دیجیتال\n"
+        f"{BTN_PORTFOLIO} — ثبت و مشاهده دارایی\n"
+        f"{BTN_CHARTS} — نمودار روند قیمت‌ها\n"
+        f"{BTN_HISTORY} — تاریخچه قیمت\n"
+        f"{BTN_SETTINGS} — تنظیمات\n"
+        f"{BTN_CALC} — تبدیل تومان به گرم طلا\n"
+        f"{BTN_ABOUT} — درباره ربات\n\n"
         "**ویژگی‌ها:**\n"
         "🔔 اعلان خرید/فروش/حرکت قیمت\n"
         "📊 تحلیل لحظه‌ای بازار\n"
@@ -889,8 +902,8 @@ PREDICT_MODELS_MISSING = (
 SETGOAL_PROMPT_GOAL = "🎯 **هدف سرمایه‌گذاری خود را انتخاب کنید:**"
 SETGOAL_PROMPT_RISK = "⚖️ **میزان ریسک‌پذیری شما:**"
 SETGOAL_NEED_GOAL = (
-    "🎯 ابتدا هدف و ریسک خود را با /setgoal تنظیم کنید، "
-    "سپس دوباره /advise را بزنید."
+    "🎯 ابتدا با دکمه «تعیین هدف» هدف و ریسک خود را تنظیم کنید، "
+    "سپس دکمه «تحلیل هوشمند» را بزنید."
 )
 
 BTN_GOAL_SHORT = "کوتاه‌مدت (۱-۷ روز)"
@@ -908,7 +921,7 @@ def setgoal_saved(goal_fa: str, risk_fa: str) -> str:
         "✅ **پروفایل سرمایه‌گذاری ذخیره شد**\n\n"
         f"🎯 هدف: {goal_fa}\n"
         f"⚖️ ریسک: {risk_fa}\n\n"
-        "حالا می‌توانید /advise را بزنید."
+        "حالا می‌توانید دکمه «تحلیل هوشمند» را بزنید."
     )
 
 

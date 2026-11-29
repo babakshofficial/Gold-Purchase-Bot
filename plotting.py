@@ -91,14 +91,14 @@ LBL_USD_TOMAN = "دلار تومان"
 LBL_OUNCE_USD = "اونس طلا دلار"
 LBL_BUY_THRESHOLD = "آستانه خرید"
 LBL_SELL_THRESHOLD = "آستانه فروش"
-LBL_PRICE_HISTORY = "تاریخچه قیمت"
-LBL_PRICE_DIFF_HISTORY = "تاریخچه اختلاف قیمت"
-LBL_GOLD_COMPARISON = "مقایسه قیمت طلا"
-LBL_GOLD_COMPARISON_24H = "مقایسه قیمت طلا ۲۴ ساعت اخیر"
-LBL_USD_CHART = "نمودار قیمت دلار"
-LBL_OUNCE_CHART = "نمودار قیمت اونس طلا"
-LBL_USER_GROWTH = "رشد کاربران"
-LBL_PRICE_DIFF_TREND = "روند اختلاف قیمت"
+LBL_PRICE_HISTORY = "نمودار خطی تاریخچه قیمت طلا"
+LBL_PRICE_DIFF_HISTORY = "نمودار نقطه‌ای اختلاف قیمت طلا"
+LBL_GOLD_COMPARISON = "نمودار خطی قیمت طلا: بازار و منصفانه"
+LBL_GOLD_COMPARISON_24H = "نمودار خطی قیمت طلا ۲۴ ساعت اخیر"
+LBL_USD_CHART = "نمودار خطی قیمت دلار"
+LBL_OUNCE_CHART = "نمودار خطی قیمت اونس طلا"
+LBL_USER_GROWTH = "نمودار مساحتی رشد کاربران"
+LBL_PRICE_DIFF_TREND = "نمودار نقطه‌ای اختلاف قیمت طلا"
 LBL_LAST_HOURS = "۲۴ ساعت اخیر"
 LBL_DAYS_AGO = "روز اخیر"
 
@@ -181,7 +181,7 @@ def finalize_chart(fig=None) -> BytesIO:
 
 LBL_PRED_HISTORY = "قیمت تاریخی"
 LBL_PRED_FORECAST = "پیش‌بینی مدل"
-LBL_PRED_TITLE = "پیش‌بینی قیمت طلا"
+LBL_PRED_TITLE = "نمودار خطی پیش‌بینی قیمت طلا"
 
 
 def generate_prediction_chart(history_tail, prediction: dict):

@@ -905,7 +905,7 @@ async def broadcast_text_to_users(
     failed = 0
     for user_id in recipients:
         try:
-            kwargs = {"chat_id": user_id, "text": text}
+            kwargs = {"chat_id": user_id, "text": text, "reply_markup": kb_home()}
             if parse_mode:
                 kwargs["parse_mode"] = parse_mode
             await bot.send_message(**kwargs)
@@ -1267,7 +1267,7 @@ async def send_daily_summary(context: ContextTypes.DEFAULT_TYPE):
         for user_tuple in users_to_notify:
             user_id = user_tuple[0]
             try:
-                await context.bot.send_message(chat_id=user_id, text=summary_message, parse_mode="Markdown")
+                await context.bot.send_message(chat_id=user_id, text=summary_message, parse_mode="Markdown", reply_markup=kb_home())
                 success_count += 1
                 logger.debug(f"Daily summary sent to user {user_id}")
                 await asyncio.sleep(0.05)
@@ -1412,7 +1412,7 @@ def generate_crypto_price_chart(symbol: str, start_time, end_time):
     set_persian_xlabel(ax, LBL_TIME)
     set_persian_ylabel(ax, LBL_CRYPTO_TOMAN)
     label = CRYPTO_SYMBOL_LABELS.get(symbol, symbol)
-    set_persian_title(ax, f"{label} ({symbol})")
+    set_persian_title(ax, f"نمودار خطی قیمت {label}")
     ax.grid(True, alpha=0.3)
     apply_rtl_xaxis(ax)
     return finalize_chart(fig)
@@ -1471,8 +1471,32 @@ def btn(text: str, data: str, style: str | None = None) -> InlineKeyboardButton:
     return InlineKeyboardButton(text, callback_data=data, style=style)
 
 
+# Opens the main menu and leaves the message it was pressed on, so reports and charts stay.
+HOME_DATA = "home"
+# Suffix for buttons under a message that must survive the press.
+KEEP_SUFFIX = ":keep"
+
+
+def home_row():
+    return [btn(msg.BTN_HOME, HOME_DATA)]
+
+
+def kb_home(*rows) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([*rows, home_row()])
+
+
 def back_row(target: str):
-    return [btn(msg.BTN_BACK, nav_back(target), STYLE_DANGER)]
+    """Navigation row of a menu: back, plus the main menu when back leads elsewhere."""
+    if target == NAV_MAIN:
+        return [btn(msg.BTN_HOME, nav_back(NAV_MAIN), STYLE_DANGER)]
+    return [
+        btn(msg.BTN_BACK, nav_back(target), STYLE_DANGER),
+        btn(msg.BTN_HOME, nav_back(NAV_MAIN)),
+    ]
+
+
+def keeps_source(query) -> bool:
+    return (query.data or "").endswith(KEEP_SUFFIX)
 
 
 def kb_back(target: str) -> InlineKeyboardMarkup:
@@ -1551,7 +1575,7 @@ async def send_portfolio_view(context: ContextTypes.DEFAULT_TYPE, chat_id: int, 
     portfolio = get_user_portfolio(user.id)
     if not portfolio or not user_has_portfolio(user.id):
         await context.bot.send_message(
-            chat_id, msg.PORTFOLIO_NOT_SET, parse_mode="Markdown", reply_markup=kb_back(NAV_MAIN)
+            chat_id, msg.PORTFOLIO_NOT_SET, parse_mode="Markdown", reply_markup=portfolio_not_set_keyboard()
         )
         return
     try:
@@ -1673,7 +1697,7 @@ async def show_menu(context: ContextTypes.DEFAULT_TYPE, chat_id: int, menu_id: s
         )
     elif menu_id == "help":
         await context.bot.send_message(
-            chat_id, msg.help_message(), parse_mode="Markdown", reply_markup=kb_back(NAV_MAIN)
+            chat_id, msg.help_message(), parse_mode="Markdown", reply_markup=help_keyboard(user.id)
         )
 
 
@@ -1696,6 +1720,17 @@ async def handle_nav_back(update: Update, context: ContextTypes.DEFAULT_TYPE):
     return await navigate_back(update, context)
 
 
+async def go_home(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Main menu button on a report: end any pending input without deleting the report."""
+    query = update.callback_query
+    await query.answer()
+    clear_nav_state(context)
+    context.user_data.pop("broadcast_draft", None)
+    context.user_data.pop("setgoal_goal", None)
+    await show_menu(context, query.message.chat_id, NAV_MAIN, query.from_user)
+    return ConversationHandler.END
+
+
 async def open_menu_from_query(query, context: ContextTypes.DEFAULT_TYPE, menu_id: str, toast: str | None = None):
     """Delete current message and open a menu from a callback query."""
     if toast:
@@ -1713,6 +1748,12 @@ async def open_menu_from_callback(update: Update, context: ContextTypes.DEFAULT_
     await open_menu_from_query(update.callback_query, context, menu_id)
 
 # ================= INLINE KEYBOARDS =================
+def help_keyboard(user_id: int):
+    return InlineKeyboardMarkup(
+        [*main_menu_keyboard(user_id).inline_keyboard, back_row(NAV_MAIN)]
+    )
+
+
 def main_menu_keyboard(user_id: int | None = None):
     keyboard = [
         [btn(msg.BTN_ANALYSIS, "gold", STYLE_SUCCESS)],
@@ -1763,6 +1804,13 @@ def portfolio_keyboard():
         back_row(NAV_MAIN),
     ]
     return InlineKeyboardMarkup(keyboard)
+
+def portfolio_not_set_keyboard():
+    return InlineKeyboardMarkup([
+        [btn(msg.BTN_SET_PORTFOLIO, "portfolio", STYLE_PRIMARY)],
+        back_row(NAV_MAIN),
+    ])
+
 
 def portfolio_setup_keyboard(back_target=NAV_PORTFOLIO, show_continue=False, step_id=None):
     rows = []
@@ -1894,10 +1942,11 @@ async def gold_analysis(update: Update, context: ContextTypes.DEFAULT_TYPE, quer
         user_msg = f"Callback: {query.data}"
         await query.answer()
         processing_msg = await context.bot.send_message(chat_id=query.message.chat_id, text=msg.PROCESSING)
-        try:
-            await query.delete_message()
-        except Exception as e:
-            logger.warning(f"Could not delete gold button message: {e}")
+        if not keeps_source(query):
+            try:
+                await query.delete_message()
+            except Exception as e:
+                logger.warning(f"Could not delete gold button message: {e}")
     else:
         user = update.effective_user
         user_msg = update.message.text
@@ -1946,19 +1995,17 @@ async def gold_analysis(update: Update, context: ContextTypes.DEFAULT_TYPE, quer
         copper_per_gram = None
         copper_per_kg = None
         silver_per_mesghal = None
-        metals_stale_note = ""
+        metals_stale = False
         try:
             metals, metals_stale = await asyncio.to_thread(fetch_metals_for_display)
             silver_per_gram = metals.silver_per_gram
             copper_per_gram = metals.copper_per_gram
             copper_per_kg = metals.copper_per_kg
             silver_per_mesghal = metals.silver_per_mesghal
-            if metals_stale:
-                metals_stale_note = msg.STALE_DATA_NOTE
         except Exception:
             logger.warning("Gold analysis: could not load silver/copper prices", exc_info=True)
 
-        stale_note = (msg.STALE_DATA_NOTE if stale else "") + metals_stale_note
+        stale_note = msg.STALE_DATA_NOTE if stale or metals_stale else ""
 
         response = msg.gold_analysis_message(
             emoji=emoji,
@@ -1981,20 +2028,15 @@ async def gold_analysis(update: Update, context: ContextTypes.DEFAULT_TYPE, quer
             silver_per_mesghal=silver_per_mesghal,
         )
 
-        if models_ready():
-            prediction = predict_future(
-                live_tala=tala, live_usd=usd_toman, live_ounce=ounce
-            )
-            if prediction.get("model_ready"):
-                goal = settings.get("invest_goal") or "medium"
-                risk = settings.get("risk_profile") or "medium"
-                signal_info = compute_signal(prediction, goal, risk)
-                response += (
-                    f"\n\n{msg.advise_header(signal_info)}"
-                    "\nبرای توصیه کامل: /advise"
-                )
-
-        await processing_msg.edit_text(response, parse_mode="Markdown", reply_markup=kb_back(NAV_MAIN))
+        # Only the market signal here: the forecast-based one can disagree with it.
+        await processing_msg.edit_text(
+            response,
+            parse_mode="Markdown",
+            reply_markup=InlineKeyboardMarkup([
+                [btn(msg.BTN_ADVISE, "advise" + KEEP_SUFFIX, STYLE_PRIMARY)],
+                back_row(NAV_MAIN),
+            ]),
+        )
 
         try:
             await audit_log(context, user.id, user.username, user_msg, f"Gold analysis: {status}, Trend: {trend_str}, Bubble: {bubble_percentage:.2f}%")
@@ -2112,7 +2154,10 @@ async def setgoal_pick_risk(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await query.edit_message_text(
         msg.setgoal_saved(GOAL_LABELS_FA[goal], RISK_LABELS_FA[risk]),
         parse_mode="Markdown",
-        reply_markup=kb_back(NAV_MAIN),
+        reply_markup=InlineKeyboardMarkup([
+            [btn(msg.BTN_ADVISE, "advise", STYLE_PRIMARY)],
+            back_row(NAV_MAIN),
+        ]),
     )
     return ConversationHandler.END
 
@@ -2122,13 +2167,18 @@ async def advise_command(update: Update, context: ContextTypes.DEFAULT_TYPE, que
     chat_id = query.message.chat_id if query else update.message.chat_id
     if query:
         await query.answer()
-        await delete_message_safe(query.message)
+        if not keeps_source(query):
+            await delete_message_safe(query.message)
 
     add_or_update_user(user.id, user.username, user.first_name)
     settings = get_user_settings(user.id)
     if not settings.get("invest_goal") or not settings.get("risk_profile"):
         await context.bot.send_message(
-            chat_id, msg.SETGOAL_NEED_GOAL, parse_mode="Markdown", reply_markup=kb_back(NAV_MAIN)
+            chat_id, msg.SETGOAL_NEED_GOAL, parse_mode="Markdown",
+            reply_markup=InlineKeyboardMarkup([
+                [btn(msg.BTN_SETGOAL, "setgoal", STYLE_PRIMARY)],
+                back_row(NAV_MAIN),
+            ]),
         )
         return
 
@@ -2175,12 +2225,12 @@ async def advise_command(update: Update, context: ContextTypes.DEFAULT_TYPE, que
         await delete_message_safe(processing)
         await _send_prediction_bundle(context, chat_id, prediction, stale=stale)
         await context.bot.send_message(
-            chat_id, msg.advise_header(signal_info), parse_mode="Markdown"
+            chat_id, msg.advise_header(signal_info), parse_mode="Markdown", reply_markup=kb_home()
         )
         # Model-written text is sent plain: stray * or _ would make Telegram reject Markdown.
         chunks = msg.split_message(f"{advice}\n\n⚠️ مسئولیت تصمیم با شماست.")
         for chunk in chunks[:-1]:
-            await context.bot.send_message(chat_id, chunk)
+            await context.bot.send_message(chat_id, chunk, reply_markup=kb_home())
         await context.bot.send_message(chat_id, chunks[-1], reply_markup=kb_back(NAV_MAIN))
         await audit_log(
             context, user.id, user.username, "/advise", f"Signal {signal_info['signal']}"
@@ -2267,7 +2317,7 @@ async def show_history_chart(update: Update, context: ContextTypes.DEFAULT_TYPE,
         if query:
             await query.answer(error_msg, show_alert=True)
         else:
-            await update.message.reply_text(error_msg)
+            await update.message.reply_text(error_msg, reply_markup=kb_home())
         return
 
     try:
@@ -2286,7 +2336,7 @@ async def show_history_chart(update: Update, context: ContextTypes.DEFAULT_TYPE,
             if query:
                 await query.answer(error_msg, show_alert=True)
             else:
-                await update.message.reply_text(error_msg)
+                await update.message.reply_text(error_msg, reply_markup=kb_home())
             return
 
         end_time = now.isoformat()
@@ -2310,7 +2360,7 @@ async def show_history_chart(update: Update, context: ContextTypes.DEFAULT_TYPE,
                 reply_markup=kb_back(NAV_HISTORY),
             )
         else:
-            await update.message.reply_photo(photo=chart, caption=caption)
+            await update.message.reply_photo(photo=chart, caption=caption, reply_markup=kb_home())
 
         try:
             await audit_log(context, user.id, user.username, user_msg, f"History chart ({timeframe}) sent successfully")
@@ -2323,7 +2373,7 @@ async def show_history_chart(update: Update, context: ContextTypes.DEFAULT_TYPE,
         if query:
             await query.answer(error_msg, show_alert=True)
         else:
-            await update.message.reply_text(error_msg)
+            await update.message.reply_text(error_msg, reply_markup=kb_home())
 
 
 async def _bot_send_with_retry(bot, *, chat_id: int, text: str, reply_markup=None, retries: int = 2):
@@ -2561,7 +2611,7 @@ async def set_threshold_type(update: Update, context: ContextTypes.DEFAULT_TYPE)
         context.user_data['setting_threshold'] = 'significant_move'
         prompt = msg.THRESHOLD_MOVE_PROMPT
     else:
-        await query.edit_message_text(msg.ERROR_INTERNAL)
+        await query.edit_message_text(msg.ERROR_INTERNAL, reply_markup=kb_home())
         return ConversationHandler.END
     chat_id = query.message.chat_id
     await delete_message_safe(query.message)
@@ -2634,7 +2684,8 @@ async def help_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, query=No
         await open_menu_from_callback(update, context, "help")
     else:
         await update.message.reply_text(
-            msg.help_message(), parse_mode="Markdown", reply_markup=kb_back(NAV_MAIN)
+            msg.help_message(), parse_mode="Markdown",
+            reply_markup=help_keyboard(update.effective_user.id),
         )
 async def handle_chart_timeframe_selection(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handles the callback query for timeframe selection."""
@@ -2722,6 +2773,10 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await navigate_back(update, context)
         return
 
+    if query.data == HOME_DATA:
+        await go_home(update, context)
+        return
+
     if query.data.startswith("changelog_"):
         await handle_changelog_callback(update, context)
         return
@@ -2733,11 +2788,11 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await audit_log(context, query.from_user.id, query.from_user.username, f"Callback: {query.data}", f"Button '{query.data}' pressed")
 
-    if query.data == "gold":
+    if query.data in ("gold", "gold" + KEEP_SUFFIX):
         await gold_analysis(update, context, query)
     elif query.data == "predict":
         await predict_command(update, context, query)
-    elif query.data == "advise":
+    elif query.data in ("advise", "advise" + KEEP_SUFFIX):
         await advise_command(update, context, query)
     elif query.data == "history_menu":
         await show_history_menu(update, context, query)
@@ -2800,7 +2855,7 @@ async def portfolio_show(update: Update, context: ContextTypes.DEFAULT_TYPE, que
     portfolio = get_user_portfolio(user.id)
     if not portfolio or not user_has_portfolio(user.id):
         await context.bot.send_message(
-            chat_id, msg.PORTFOLIO_NOT_SET, parse_mode="Markdown", reply_markup=kb_back(NAV_MAIN)
+            chat_id, msg.PORTFOLIO_NOT_SET, parse_mode="Markdown", reply_markup=portfolio_not_set_keyboard()
         )
         return ConversationHandler.END
 
@@ -2875,7 +2930,11 @@ async def _portfolio_finish_setup(context, chat_id, user_id):
     back_target = portfolio_setup_back_target(user_id)
     if _portfolio_setup_is_empty(context):
         await context.bot.send_message(
-            chat_id, msg.PORTFOLIO_EMPTY_ERROR, parse_mode="Markdown", reply_markup=kb_back(NAV_MAIN)
+            chat_id, msg.PORTFOLIO_EMPTY_ERROR, parse_mode="Markdown",
+            reply_markup=InlineKeyboardMarkup([
+                [btn(msg.BTN_UPDATE_PORTFOLIO, "portfolio_update", STYLE_PRIMARY)],
+                back_row(NAV_MAIN),
+            ]),
         )
         _clear_portfolio_setup_data(context)
         return ConversationHandler.END
@@ -2921,7 +2980,12 @@ async def _portfolio_finish_setup(context, chat_id, user_id):
     _clear_portfolio_setup_data(context)
 
     await context.bot.send_message(
-        chat_id, msg.PORTFOLIO_SAVED, parse_mode="Markdown", reply_markup=portfolio_keyboard()
+        chat_id, msg.PORTFOLIO_SAVED, parse_mode="Markdown",
+        reply_markup=InlineKeyboardMarkup([
+            [btn(msg.BTN_PORTFOLIO, "portfolio", STYLE_PRIMARY),
+             btn(msg.BTN_SETTINGS, "settings")],
+            back_row(NAV_MAIN),
+        ]),
     )
     portfolio = get_user_portfolio(user_id)
     if portfolio and user_has_portfolio(user_id):
@@ -3072,7 +3136,7 @@ async def send_portfolio_daily_report(context: ContextTypes.DEFAULT_TYPE):
                 unpriced=values['unpriced'],
             )
             try:
-                await context.bot.send_message(chat_id=user_id, text=report, parse_mode="Markdown")
+                await context.bot.send_message(chat_id=user_id, text=report, parse_mode="Markdown", reply_markup=kb_home())
                 success_count += 1
                 await asyncio.sleep(0.05)
             except Exception as e:
@@ -3247,6 +3311,7 @@ def admin_db_clean_confirm_keyboard():
     return InlineKeyboardMarkup([
         [btn(msg.BTN_CONFIRM_COMPACT, "db_clean_old_confirm", STYLE_DANGER)],
         [btn(msg.BTN_ABORT, "admin_db")],
+        home_row(),
     ])
 
 def admin_export_keyboard():
@@ -3282,7 +3347,7 @@ async def admin_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, query=N
         if query:
             await query.answer(msg.ERROR_ACCESS_DENIED, show_alert=True)
         else:
-            await update.message.reply_text(msg.ERROR_ACCESS_DENIED)
+            await update.message.reply_text(msg.ERROR_ACCESS_DENIED, reply_markup=kb_home())
         return
 
     response = msg.ADMIN_PANEL
@@ -3330,7 +3395,7 @@ async def admin_health_check(update: Update, context: ContextTypes.DEFAULT_TYPE,
         if query:
             await query.answer(msg.ERROR_ACCESS_DENIED, show_alert=True)
         else:
-            await update.message.reply_text(msg.ERROR_ACCESS_DENIED)
+            await update.message.reply_text(msg.ERROR_ACCESS_DENIED, reply_markup=kb_home())
         return
 
     health_status = []
@@ -3404,7 +3469,7 @@ async def admin_health_check(update: Update, context: ContextTypes.DEFAULT_TYPE,
 async def test_audit(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Test audit logging - admin only"""
     if not is_admin(update.effective_user.id):
-        await update.message.reply_text("❌ شما دسترسی ندارید")
+        await update.message.reply_text("❌ شما دسترسی ندارید", reply_markup=kb_home())
         return
     user = update.effective_user
     user_msg = "Command: /test_audit"
@@ -3414,6 +3479,7 @@ async def test_audit(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "PRIVATE\\_CHANNEL\\_ID تنظیم نشده است.\n"
             "لطفاً آن را در فایل .env تنظیم کنید.",
             parse_mode="Markdown",
+            reply_markup=kb_home(),
         )
         return
 
@@ -3434,6 +3500,7 @@ async def test_audit(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"پیام با موفقیت به کانال {md(PRIVATE_CHANNEL_ID)} ارسال شد.\n"
             "لاگ‌ها باید کار کنند.",
             parse_mode="Markdown",
+            reply_markup=kb_home(),
         )
         await audit_log(context, user.id, user.username, user_msg, "Audit log test successful")
     except Exception as e:
@@ -3445,13 +3512,14 @@ async def test_audit(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "2. ربات باید ادمین کانال باشد\n"
             "3. ID کانال باید با - شروع شود (مثلاً -1001234567890)\n"
             "4. برای گرفتن ID کانال، پیامی را forward کنید به @userinfobot",
-            parse_mode="Markdown"
+            parse_mode="Markdown",
+            reply_markup=kb_home(),
         )
         await audit_log(context, user.id, user.username, user_msg, f"Audit log test failed: {e}")
 
 async def admin_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id):
-        await update.message.reply_text("❌ شما دسترسی ندارید")
+        await update.message.reply_text("❌ شما دسترسی ندارید", reply_markup=kb_home())
         return
     user = update.effective_user
     user_msg = "Command: /stats"
@@ -3682,7 +3750,8 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
             await context.bot.send_photo(
                 chat_id=query.message.chat_id,
                 photo=chart,
-                caption="📈 نمودار مقایسه قیمت (24 ساعت اخیر)"
+                caption="📈 نمودار مقایسه قیمت (24 ساعت اخیر)",
+                reply_markup=kb_home()
             )
             await query.message.reply_text("نمودار ارسال شد", reply_markup=admin_charts_keyboard())
         else:
@@ -3697,7 +3766,8 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
             await context.bot.send_photo(
                 chat_id=query.message.chat_id,
                 photo=chart,
-                caption="📊 نمودار اختلاف قیمت (7 روز اخیر)"
+                caption="📊 نمودار اختلاف قیمت (7 روز اخیر)",
+                reply_markup=kb_home()
             )
             await query.message.reply_text("نمودار ارسال شد", reply_markup=admin_charts_keyboard())
         else:
@@ -3712,7 +3782,8 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
             await context.bot.send_photo(
                 chat_id=query.message.chat_id,
                 photo=chart,
-                caption="👥 نمودار رشد کاربران (30 روز اخیر)"
+                caption="👥 نمودار رشد کاربران (30 روز اخیر)",
+                reply_markup=kb_home()
             )
             await query.message.reply_text("نمودار ارسال شد", reply_markup=admin_charts_keyboard())
         else:
@@ -3826,7 +3897,8 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
             chat_id=query.message.chat_id,
             document=file,
             filename=file.name,
-            caption="📊 خروجی لیست کاربران"
+            caption="📊 خروجی لیست کاربران",
+            reply_markup=kb_home()
         )
         await query.message.reply_text("✅ فایل ارسال شد", reply_markup=admin_export_keyboard())
     elif query.data.startswith("export_prices_"):
@@ -3840,7 +3912,8 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
             chat_id=query.message.chat_id,
             document=file,
             filename=file.name,
-            caption=f"💰 خروجی قیمت‌ها ({days} روز اخیر)"
+            caption=f"💰 خروجی قیمت‌ها ({days} روز اخیر)",
+            reply_markup=kb_home()
         )
         await query.message.reply_text("✅ فایل ارسال شد", reply_markup=admin_export_keyboard())
     elif query.data.startswith("export_crypto_"):
@@ -3855,6 +3928,7 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
             document=file,
             filename=file.name,
             caption=f"🪙 خروجی ارز دیجیتال ({days} روز اخیر)",
+            reply_markup=kb_home(),
         )
         await query.message.reply_text("✅ فایل ارسال شد", reply_markup=admin_export_keyboard())
     elif query.data == "admin_broadcast_menu":
@@ -3862,33 +3936,32 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
         user = query.from_user
         await delete_message_safe(query.message)
         await show_menu(context, chat_id, NAV_ADMIN_BROADCAST, user)
-    elif query.data == "admin_broadcast_general":
-        await query.edit_message_text(
-            "📢 **ارسال پیام همگانی**\n"
-            "برای ارسال پیام به همه کاربران، از دستور زیر استفاده کنید:\n"
-            "/broadcast",
-            reply_markup=InlineKeyboardMarkup([back_row(NAV_ADMIN)])
-        )
     elif query.data == "admin_broadcast_targeted":
         example_target_msg = "🎯 **ارسال هدفمند**\n\n"
         example_target_msg += "این ویژگی اکنون فقط یک مثال است.\n"
         example_target_msg += "برای پیاده‌سازی کامل، باید منطق جدیدی در `admin_broadcast_send` اضافه شود.\n"
         example_target_msg += "مثلاً، ارسال به کاربرانی که `buy_threshold` آن‌ها کمتر از 80,000 تومان است.\n\n"
         example_target_msg += "برای این کار، باید یک ورودی جدید برای مقدار آستانه دریافت شود و سپس لیست کاربران مطابق با شرط فیلتر شود.\n\n"
-        example_target_msg += "کد فعلی فقط `/broadcast` عمومی را پیاده می‌کند. لطفاً برای اهداف هدفمند، دستور `/broadcast` را اجرا کرده و سپس کد `admin_broadcast_send` را بر اساس نیاز تغییر دهید."
+        example_target_msg += "کد فعلی فقط ارسال همگانی را پیاده می‌کند. لطفاً برای اهداف هدفمند، کد `admin_broadcast_send` را بر اساس نیاز تغییر دهید."
 
         await query.edit_message_text(
             example_target_msg,
-            reply_markup=InlineKeyboardMarkup([back_row(NAV_ADMIN)])
+            reply_markup=InlineKeyboardMarkup([
+                [btn(msg.BTN_BROADCAST_GENERAL, "admin_broadcast_general", STYLE_PRIMARY)],
+                back_row(NAV_ADMIN),
+            ])
         )
 
 async def admin_broadcast_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if query:
+        await query.answer()
     if not is_admin(update.effective_user.id):
-        await update.message.reply_text("❌ شما دسترسی ندارید")
+        await update.effective_message.reply_text("❌ شما دسترسی ندارید", reply_markup=kb_home())
         return ConversationHandler.END
     user = update.effective_user
-    user_msg = "Command: /broadcast"
-    await update.message.reply_text(
+    user_msg = f"Callback: {query.data}" if query else "Command: /broadcast"
+    await update.effective_message.reply_text(
         msg.ADMIN_BROADCAST_PROMPT,
         reply_markup=kb_back(NAV_ADMIN),
     )
@@ -3897,7 +3970,7 @@ async def admin_broadcast_start(update: Update, context: ContextTypes.DEFAULT_TY
 
 async def admin_broadcast_preview(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id):
-        await update.message.reply_text("❌ شما دسترسی ندارید")
+        await update.message.reply_text("❌ شما دسترسی ندارید", reply_markup=kb_home())
         return ConversationHandler.END
     message = update.message.text or ""
     context.user_data["broadcast_draft"] = message
@@ -3908,6 +3981,7 @@ async def admin_broadcast_preview(update: Update, context: ContextTypes.DEFAULT_
             [
                 [btn(msg.BTN_BROADCAST_SEND, "broadcast_confirm", STYLE_SUCCESS)],
                 [btn(msg.BTN_BROADCAST_CANCEL, "broadcast_cancel", STYLE_DANGER)],
+                home_row(),
             ]
         ),
     )
@@ -3923,11 +3997,11 @@ async def admin_broadcast_send(update: Update, context: ContextTypes.DEFAULT_TYP
     await query.answer()
     if query.data != "broadcast_confirm":
         context.user_data.pop("broadcast_draft", None)
-        await query.edit_message_text("❌ ارسال همگانی لغو شد.")
+        await query.edit_message_text("❌ ارسال همگانی لغو شد.", reply_markup=kb_home())
         return ConversationHandler.END
     message = context.user_data.pop("broadcast_draft", None)
     if not message:
-        await query.edit_message_text("❌ متنی برای ارسال پیدا نشد.")
+        await query.edit_message_text("❌ متنی برای ارسال پیدا نشد.", reply_markup=kb_home())
         return ConversationHandler.END
     success, failed = await broadcast_text_to_users(context.bot, message, parse_mode=None)
     await query.edit_message_text(
@@ -4172,7 +4246,7 @@ async def handle_changelog_callback(update: Update, context: ContextTypes.DEFAUL
 async def changelog_edit_receive(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Save admin-edited changelog text and re-show the prompt."""
     if not is_admin(update.effective_user.id):
-        await update.message.reply_text("❌ شما دسترسی ندارید")
+        await update.message.reply_text("❌ شما دسترسی ندارید", reply_markup=kb_home())
         return ConversationHandler.END
     text = (update.message.text or "").strip()
     if not text:
@@ -4184,7 +4258,7 @@ async def changelog_edit_receive(update: Update, context: ContextTypes.DEFAULT_T
     context.bot_data["changelog_draft"] = text
     context.bot_data["changelog_head"] = head
     context.user_data.pop("awaiting_changelog_edit", None)
-    await update.message.reply_text(msg.CHANGELOG_EDIT_SAVED)
+    await update.message.reply_text(msg.CHANGELOG_EDIT_SAVED, reply_markup=kb_home())
     await send_changelog_prompt(context.bot, update.effective_chat.id, text)
     return ConversationHandler.END
 
@@ -4291,10 +4365,17 @@ def save_user_alert_state(
         conn.close()
 
 
-async def _send_user_alert(context, user_id, text, label) -> bool:
+async def _send_user_alert(context, user_id, text, label, *, personal: bool = False) -> bool:
     """False when the alert should be tried again on the next monitor run."""
     try:
-        await context.bot.send_message(chat_id=user_id, text=text, parse_mode="Markdown")
+        button = (
+            btn(msg.BTN_ADVISE, "advise" + KEEP_SUFFIX, STYLE_PRIMARY)
+            if personal
+            else btn(msg.BTN_ANALYSIS, "gold" + KEEP_SUFFIX, STYLE_SUCCESS)
+        )
+        await context.bot.send_message(
+            chat_id=user_id, text=text, parse_mode="Markdown", reply_markup=kb_home([button])
+        )
         logger.info("%s alert sent to user %s", label, user_id)
         await asyncio.sleep(0.05)
         return True
@@ -4344,7 +4425,7 @@ async def monitor_prices(context: ContextTypes.DEFAULT_TYPE):
             logger.debug("Monitor Prices - User %s: Calculated Fair: %.2f, Diff (Var): %.2f", user_id, fair, var)
 
             invest_goal, risk_profile = goal_map.get(user_id, (None, None))
-            use_ml = (
+            use_ml = bool(
                 prediction
                 and prediction.get("model_ready")
                 and invest_goal
@@ -4387,15 +4468,21 @@ async def monitor_prices(context: ContextTypes.DEFAULT_TYPE):
                 market_delivered = await _send_user_alert(
                     context,
                     user_id,
-                    msg.alert_buy(analysis_time_str, verdict, int(var), tala, int(fair)),
+                    msg.alert_buy(
+                        analysis_time_str, verdict, int(var), tala, int(fair), personal=use_ml
+                    ),
                     "BUY",
+                    personal=use_ml,
                 )
             elif send_market and alertable == "SELL":
                 market_delivered = await _send_user_alert(
                     context,
                     user_id,
-                    msg.alert_sell(analysis_time_str, verdict, int(var), tala, int(fair)),
+                    msg.alert_sell(
+                        analysis_time_str, verdict, int(var), tala, int(fair), personal=use_ml
+                    ),
                     "SELL",
+                    personal=use_ml,
                 )
             if not market_delivered:
                 next_market, next_kind, next_sent_at = prev_market, sent_kind, sent_at
@@ -4451,7 +4538,7 @@ async def check_data_freshness(context: ContextTypes.DEFAULT_TYPE):
 async def _notify_admins(context, text: str):
     for admin_id in ADMIN_IDS:
         try:
-            await context.bot.send_message(chat_id=admin_id, text=text)
+            await context.bot.send_message(chat_id=admin_id, text=text, reply_markup=kb_home())
         except Exception as exc:
             logger.warning("Admin notification failed for %s: %s", admin_id, exc)
 
@@ -4468,7 +4555,7 @@ async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE):
     logger.error("Unhandled error for update %s", update, exc_info=error)
     if isinstance(update, Update) and update.effective_chat:
         try:
-            await context.bot.send_message(update.effective_chat.id, msg.ERROR_GENERIC)
+            await context.bot.send_message(update.effective_chat.id, msg.ERROR_GENERIC, reply_markup=kb_home())
         except Exception as exc:
             logger.warning("Could not report the error to the user: %s", exc)
 
@@ -4495,7 +4582,11 @@ def conversation(entry_points, states, fallbacks=()):
             **states,
             ConversationHandler.TIMEOUT: [TypeHandler(Update, on_conversation_timeout)],
         },
-        fallbacks=[*fallbacks, CommandHandler("cancel", cancel_conversation)],
+        fallbacks=[
+            CallbackQueryHandler(go_home, pattern=f"^{HOME_DATA}$"),
+            *fallbacks,
+            CommandHandler("cancel", cancel_conversation),
+        ],
         conversation_timeout=CONVERSATION_TIMEOUT_SEC,
     )
 
@@ -4615,7 +4706,10 @@ def main():
     app.add_handler(CommandHandler("health", admin_health_check))
 
     broadcast_conv_handler = conversation(
-        entry_points=[CommandHandler("broadcast", admin_broadcast_start)],
+        entry_points=[
+            CommandHandler("broadcast", admin_broadcast_start),
+            CallbackQueryHandler(admin_broadcast_start, pattern="^admin_broadcast_general$"),
+        ],
         states={
             ASK_BROADCAST: [
                 MessageHandler(filters.TEXT & ~filters.COMMAND, admin_broadcast_preview),
@@ -4694,7 +4788,7 @@ def main():
             job_queue.run_repeating(scheduled_train_job, interval=train_interval_sec, first=train_interval_sec)
             job_queue.run_daily(database_backup_job, time=time(hour=4, minute=0, tzinfo=TEHRAN_TZ))
             daily_time = time(hour=9, minute=0, tzinfo=TEHRAN_TZ)
-            portfolio_time = time(hour=9, minute=5, tzinfo=TEHRAN_TZ)
+            portfolio_time = time(hour=14, minute=0, tzinfo=TEHRAN_TZ)
             job_queue.run_daily(send_daily_summary, time=daily_time)
             job_queue.run_daily(send_portfolio_daily_report, time=portfolio_time)
             logger.info("Price monitoring and daily jobs enabled")
